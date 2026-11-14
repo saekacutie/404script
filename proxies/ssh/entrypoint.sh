@@ -63,15 +63,15 @@ if [ "$CREATED" -eq 0 ]; then
 fi
 
 
-# nginx starts LAST, once every local service accepts connections. Starting it
-# first would let a request arrive while a bridge is still booting (502/503).
+# The gateway starts LAST, once Dropbear accepts connections, so no request
+# can arrive while the backend is still booting.
 wait_port() {
     local port="$1" tries="${2:-60}" i
     for ((i = 0; i < tries; i++)); do
         (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null && return 0
         sleep 0.25
     done
-    echo "[!] port ${port} did not come up in time - starting nginx anyway (watchdog keeps retrying)"
+    echo "[!] port ${port} did not come up in time - starting gateway anyway (watchdog keeps retrying)"
     return 1
 }
 
@@ -86,14 +86,6 @@ start_udpgw() {
         --loglevel warning &
     UDPGW_PID=$!
 }
-start_ssh_bridge() {
-    python3 /opt/ws_bridge.py 2222 127.0.0.1 2200 ssh &
-    SSH_BRIDGE_PID=$!
-}
-start_ovpn_bridge() {
-    python3 /opt/ws_bridge.py 2223 "$OVPN_UPSTREAM_HOST" "$OVPN_UPSTREAM_PORT" ovpn &
-    OVPN_BRIDGE_PID=$!
-}
 start_cert() {
     python3 /opt/cert_server.py &
     CERT_PID=$!
@@ -103,13 +95,8 @@ echo "[+] Starting Dropbear on 127.0.0.1:2200..."
 start_dropbear
 echo "[+] Starting BadVPN UDPGW on 127.0.0.1:7300..."
 start_udpgw
-echo "[+] /saeka-ssh -> Dropbear"
-start_ssh_bridge
-
-OVPN_BRIDGE_PID=""
 if [ -n "$OVPN_UPSTREAM_HOST" ]; then
     echo "[+] /saeka-ovpn -> ${OVPN_UPSTREAM_HOST}:${OVPN_UPSTREAM_PORT}"
-    start_ovpn_bridge
 else
     echo "[!] OVPN_UPSTREAM_HOST not set - /saeka-ovpn disabled (SSH unaffected)."
 fi
@@ -125,16 +112,11 @@ echo "[+] Starting watchdog..."
     sleep 10
     kill -0 "$DROPBEAR_PID"    2>/dev/null || { echo "[watchdog] dropbear died";    start_dropbear; }
     kill -0 "$UDPGW_PID"       2>/dev/null || { echo "[watchdog] udpgw died";        start_udpgw; }
-    kill -0 "$SSH_BRIDGE_PID"  2>/dev/null || { echo "[watchdog] ssh bridge died";   start_ssh_bridge; }
     kill -0 "$CERT_PID"        2>/dev/null || { echo "[watchdog] cert server died";  start_cert; }
-    if [ -n "$OVPN_BRIDGE_PID" ]; then
-        kill -0 "$OVPN_BRIDGE_PID" 2>/dev/null || { echo "[watchdog] ovpn bridge died"; start_ovpn_bridge; }
-    fi
   done
 ) &
 
 wait_port 2200 || true
-wait_port 2222 || true
-[ -z "$OVPN_UPSTREAM_HOST" ] || wait_port 2223 || true
-echo "[+] Starting nginx..."
-exec nginx -g "daemon off;"
+export GATEWAY_DEFAULT=ssh SSH_TARGET=127.0.0.1:2200 OVPN_UPSTREAM_HOST OVPN_UPSTREAM_PORT
+echo "[+] Starting gateway on :${PORT:-8080}..."
+exec python3 -u /opt/gateway.py

@@ -1074,6 +1074,9 @@ if [ "$STANDALONE" -eq 1 ]; then
     esac
     if [ "$GATEWAY_FAIL" -ne 0 ]; then
         echo ""
+        echo -e "  ${YELLOW}Gateway self-report (/healthz):${RESET}"
+        curl -s --max-time 8 "https://${CLEAN_HOST}/healthz" 2>/dev/null | sed 's/^/    /' || true
+        echo ""
         echo -e "  ${YELLOW}Last container log lines:${RESET}"
         gcloud logging read "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${SERVICE_NAME}\"" \
             --project="$PROJECT_ID" --limit=30 --freshness=15m --format='value(textPayload)' 2>/dev/null \

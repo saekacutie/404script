@@ -22,3 +22,12 @@ and SNI. The load balancer adds a monthly forwarding-rule cost. Not exercised he
 **Limits that no setting removes.** Cloud Run ends any request after 3600 s, so a single connection lasts
 at most one hour; clients must reconnect. XHTTP `packet-up` sends separate POSTs, which only work when they
 land on the same instance (use `stream-up` / `stream-one`, or `--max-instances 1`).
+
+## Engines 7 (SSH) and 8 (OVPN relay): gateway replaces nginx
+
+`proxies/common/gateway.py` is now the only process on `$PORT` for both images (no nginx, no
+bridge hop). Any request with `Upgrade:` gets the upstream connected **first**, then
+`101 Switching Protocols`; an unreachable target gives an honest `502`, an unconfigured one `404`.
+`/health` -> 200, `/healthz` -> JSON self-report, `/cert` -> .ovpn download, everything else -> panel.
+Tests: `python3 proxies/test_gateway.py`, `python3 proxies/test_cert_server.py`.
+Not verified on real Cloud Run (no Docker/GCP in the build sandbox). The generated `.ovpn` `remote` is the VM IP.

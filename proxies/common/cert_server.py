@@ -9,9 +9,9 @@ stale credential snapshot.
 """
 import base64
 import binascii
+import hashlib
 import hmac
 import os
-import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -20,6 +20,57 @@ FILENAME = "".join(
     c for c in os.environ.get("CERT_FILENAME", "saeka.ovpn")
     if c.isalnum() or c in "._-"
 ) or "saeka.ovpn"
+
+
+# --- SHA-512 crypt ($6$), the format deploy.sh stores with `openssl passwd -6` ----------------
+# Done in pure Python on purpose: the OVPN relay image has no openssl binary, so shelling out
+# made every login fail. Checked against `openssl passwd -6` in proxies/test_cert_server.py.
+_B64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_ORDER = ((0, 21, 42), (22, 43, 1), (44, 2, 23), (3, 24, 45), (25, 46, 4), (47, 5, 26), (6, 27, 48),
+          (28, 49, 7), (50, 8, 29), (9, 30, 51), (31, 52, 10), (53, 11, 32), (12, 33, 54), (34, 55, 13),
+          (56, 14, 35), (15, 36, 57), (37, 58, 16), (59, 17, 38), (18, 39, 60), (40, 61, 19), (62, 20, 41))
+MAX_PASSWORD = 256
+
+
+def sha512_crypt(password, setting):
+    """Return the $6$ hash of `password` (bytes) for `setting` ('$6$[rounds=N$]salt[$...]'), or None."""
+    if not setting.startswith("$6$"):
+        return None
+    rest = setting[3:]
+    rounds, custom = 5000, False
+    if rest.startswith("rounds="):
+        value, _, rest = rest[7:].partition("$")
+        if not value.isdigit():
+            return None
+        rounds, custom = min(max(int(value), 1000), 999999999), True
+    salt = rest.split("$", 1)[0][:16].encode()
+    n = len(password)
+    b = hashlib.sha512(password + salt + password).digest()
+    a = hashlib.sha512(password + salt + (b * (n // 64 + 1))[:n])
+    i = n
+    while i:
+        a.update(b if i & 1 else password)
+        i >>= 1
+    ad = a.digest()
+    p = (hashlib.sha512(password * n).digest() * (n // 64 + 1))[:n]
+    s = (hashlib.sha512(salt * (16 + ad[0])).digest() * (len(salt) // 64 + 1))[:len(salt)]
+    c = ad
+    for r in range(rounds):
+        h = hashlib.sha512()
+        h.update(p if r & 1 else c)
+        if r % 3:
+            h.update(s)
+        if r % 7:
+            h.update(p)
+        h.update(c if r & 1 else p)
+        c = h.digest()
+    out = []
+    for x, y, z in _ORDER:
+        v = (c[x] << 16) | (c[y] << 8) | c[z]
+        out.extend(_B64[(v >> (6 * k)) & 63] for k in range(4))
+    v = c[63]
+    out.extend(_B64[(v >> (6 * k)) & 63] for k in range(2))
+    return "$6$%s%s$%s" % ("rounds=%d$" % rounds if custom else "", salt.decode(), "".join(out))
 
 
 def load_profile():
@@ -78,22 +129,18 @@ def check_auth(header, users):
     if not separator:
         return False
 
+    if len(password) > MAX_PASSWORD:
+        return False
+
     # Compare every entry instead of returning on the first match.
     ok = False
     for expected_user, expected_password in users.items():
         if expected_password.startswith("$6$"):
-            salt = expected_password.split("$", 3)[2]
-            try:
-                result = subprocess.run(
-                    ["openssl", "passwd", "-6", "-salt", salt, "-stdin"],
-                    input=password, text=True, capture_output=True, timeout=2, check=True,
-                ).stdout.strip()
-            except (OSError, subprocess.SubprocessError):
-                result = ""
-            password_ok = hmac.compare_digest(result, expected_password)
+            result = sha512_crypt(password.encode("utf-8"), expected_password) or ""
+            password_ok = hmac.compare_digest(result.encode(), expected_password.encode())
         else:
-            password_ok = hmac.compare_digest(expected_password, password)
-        ok |= hmac.compare_digest(expected_user, user) and password_ok
+            password_ok = hmac.compare_digest(expected_password.encode(), password.encode())
+        ok |= hmac.compare_digest(expected_user.encode(), user.encode()) and password_ok
     return ok
 
 
