@@ -229,6 +229,64 @@ class T(unittest.TestCase):
         self.assertFalse(server.HOST_RE.match("a.b.example.com"))
         self.assertTrue(server.HOST_RE.match("svc-abc-uc.a.run.app"))
 
+    def test_discovery_finds_own_url_and_sibling_panels(self):
+        """Cloud Run Admin API (faked) -> own URL + every sibling that really is a Saeka panel."""
+        import re
+        peer_ok, peer_other = peer_server(), peer_server(healthy=False)
+        me_port = peer_server().server_port
+        ok_h, other_h, me_h = ("127.0.0.1:%d" % x for x in (peer_ok.server_port, peer_other.server_port, me_port))
+        calls = []
+
+        class Run(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                calls.append((self.path, self.headers.get("Authorization")))
+                if self.headers.get("Authorization") != "Bearer tok":
+                    self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers(); return
+                if "/services/mysvc" in self.path:
+                    d = {"name": "projects/p1/locations/r1/services/mysvc", "uri": "https://" + me_h}
+                else:
+                    d = {"services": [
+                        {"name": "projects/p1/locations/r1/services/mysvc", "uri": "https://" + me_h},
+                        {"name": "projects/p1/locations/r1/services/sibling", "uri": "https://" + ok_h},
+                        {"name": "projects/p1/locations/r2/services/not-a-panel", "uri": "https://" + other_h},
+                        {"name": "projects/p1/locations/r2/services/weird", "uri": "https://evil.example.com"}]}
+                b = json.dumps(d).encode(); self.send_response(200)
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        run = ThreadingHTTPServer(("127.0.0.1", 0), Run)
+        threading.Thread(target=run.serve_forever, daemon=True).start()
+        saved = (server.HOST_RE, server.PEER_URL, server.RUN_API, dict(os.environ), server.metadata)
+        server.HOST_RE = re.compile(r"^[0-9.]+:[0-9]+$"); server.PEER_URL = "http://{host}{base}"
+        server.RUN_API = "http://127.0.0.1:%d" % run.server_port
+        os.environ.update(PANEL_GCS_TOKEN="tok", K_SERVICE="mysvc", PANEL_PROJECT_ID="p1", PANEL_REGION="r1",
+                          PANEL_REGISTRY_FILE=os.path.join(tempfile.mkdtemp(), "r.json"))
+        os.environ.pop("PANEL_BUCKET", None); os.environ.pop("PANEL_REGISTRY_BUCKET", None)
+        try:
+            r = server.Registry(server.Store())
+            rep = r.discover()
+            self.assertEqual(rep["error"], "")
+            self.assertEqual(r.self_host, me_h)                       # own URL learned from the API, no Host header needed
+            self.assertEqual(rep["scanned"], 4)
+            self.assertEqual(rep["found"], [ok_h])                    # the non-panel and the foreign host are ignored
+            self.assertEqual(rep["added"], [ok_h])
+            self.assertEqual(rep["own"], me_h)
+            self.assertEqual(r.discover()["added"], [])               # second run: nothing new, no duplicates
+            hosts = {x["host"] for x in r.listing()["servers"]}
+            self.assertEqual(hosts, {me_h, ok_h})
+            # a refused API call is explained, not swallowed
+            os.environ["PANEL_GCS_TOKEN"] = "wrong"
+            r2 = server.Registry(server.Store())
+            self.assertIn("roles/run.viewer", r2.discover()["error"])
+            # not on Cloud Run / no project: clean error
+            os.environ.pop("PANEL_PROJECT_ID")
+            server.metadata = lambda *a, **k: (_ for _ in ()).throw(OSError("no metadata"))
+            self.assertIn("not running on Google Cloud", server.Registry(server.Store()).discover()["error"])
+        finally:
+            server.HOST_RE, server.PEER_URL, server.RUN_API = saved[:3]
+            os.environ.clear(); os.environ.update(saved[3])
+            server.metadata = saved[4]
+            for x in (run, peer_ok, peer_other): x.shutdown()
+
     def test_standalone_engines_describe_their_tunnels(self):
         saved = (server.XRAY_CONFIG, server.ENGINE, dict(os.environ))
         try:

@@ -503,7 +503,7 @@ dialog.wide{width:min(720px,94vw)}
       <button class="btn" type="submit">Add</button>
     </form>
     <div class="err" id="srvErr" role="alert"></div>
-    <div class="dl-a"><button class="btn pri" id="srvScan" type="button">Scan again</button></div>
+    <div class="dl-a"><button class="btn" id="srvDisc" type="button" title="Ask Google Cloud which Cloud Run services in this project are Saeka panels">Discover deployed URLs</button><button class="btn pri" id="srvScan" type="button">Scan again</button></div>
   </div>
 </dialog>
 
@@ -1192,6 +1192,21 @@ function openFind() {
 $('#findServer').addEventListener('click', openFind);
 $('#fFind').addEventListener('click', openFind);
 $('#srvScan').addEventListener('click', () => scanServers());
+$('#srvDisc').addEventListener('click', async () => {
+  const b = $('#srvDisc'); b.disabled = true; b.innerHTML = SPIN + ' Discovering';
+  $('#srvErr').textContent = '';
+  try {
+    const r = await api('/api/servers/discover', {}, 30000);
+    if (r.status === 401) { S.authed = false; setLocked(true); dlgSrv.close(); toast('Session ended - unlock again', true); }
+    else if (r.ok && r.data) {
+      renderServers(r.data);
+      const d = r.data.discover || {};
+      if (d.error) $('#srvErr').textContent = 'Discovery: ' + d.error;
+      else toast(d.added && d.added.length ? 'Found ' + d.added.length + ' new server' + (d.added.length === 1 ? '' : 's') : 'No new servers (' + (d.scanned || 0) + ' Cloud Run services checked)');
+    } else $('#srvErr').textContent = (r.data && r.data.error) || 'Discovery failed (HTTP ' + r.status + ')';
+  } catch (e) { $('#srvErr').textContent = 'Could not reach the panel.'; }
+  b.disabled = false; b.textContent = 'Discover deployed URLs';
+});
 $('#srvAdd').addEventListener('submit', async ev => {
   ev.preventDefault();
   const el = $('#srvHost'), v = el.value.trim(); if (!v) return;

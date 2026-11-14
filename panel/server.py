@@ -459,6 +459,18 @@ def explain_gcs_error(e):
     return "%s: %s" % (type(e).__name__, e)
 
 
+def explain_run_error(e):
+    """Turn a Cloud Run Admin API failure into one sentence that says what to fix."""
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (401, 403):
+            return ("HTTP %d: the service account may not read Cloud Run services - enable run.googleapis.com "
+                    "and grant it roles/run.viewer" % e.code)
+        if e.code == 404:
+            return "HTTP 404: the Cloud Run service or project was not found"
+        return "HTTP %d from the Cloud Run API" % e.code
+    return "%s: %s" % (type(e).__name__, e)
+
+
 class Store:
     def __init__(self):
         self.lock = threading.RLock()
@@ -685,6 +697,8 @@ HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62})(?:\.[a-z0-9-]{1,40}){1,2}\.r
 PEER_URL = os.environ.get("PANEL_PEER_URL", "https://{host}{base}")     # tests point this at 127.0.0.1
 REG_STALE = 7 * 86400          # a server that has been down this long is dropped from the list
 REG_BEAT = 300                 # own heartbeat interval
+RUN_API = os.environ.get("PANEL_RUN_API", "https://run.googleapis.com").rstrip("/")   # tests point this at 127.0.0.1
+DISCOVER_ON = os.environ.get("PANEL_DISCOVER", "1") != "0"
 
 
 def cred_fingerprint(eps):
@@ -776,12 +790,54 @@ class Registry:
             self.self_host = h
             threading.Thread(target=self.heartbeat, kwargs={"force": True}, daemon=True).start()
 
+    # ---- Cloud Run discovery (Admin API v2, authenticated with this service's own identity)
+    def _ids(self):
+        """(project id, region) of this deployment; env overrides first, then the metadata server."""
+        project = os.environ.get("PANEL_PROJECT_ID", "").strip() or metadata("project/project-id", timeout=2.0)
+        region = os.environ.get("PANEL_REGION", "").strip().lower() or metadata("instance/region", timeout=2.0).rsplit("/", 1)[-1]
+        return project, region
+
+    def _run_get(self, path):
+        req = urllib.request.Request(RUN_API + path, headers={"Authorization": "Bearer " + self.store._token(),
+                                                              "User-Agent": "saeka-panel/discover"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+
+    @staticmethod
+    def _hosts_of(svc):
+        """Every run.app host a Cloud Run service answers on (new and old URL format), `uri` first."""
+        urls = ([svc.get("uri")] if svc.get("uri") else []) + list(svc.get("urls") or [])
+        out = []
+        for u in urls:
+            h = urllib.parse.urlsplit(str(u)).netloc.lower()
+            if HOST_RE.match(h) and h not in out:
+                out.append(h)
+        return out
+
+    def own_url(self):
+        """This service's real URL straight from the Cloud Run API (None when not on Cloud Run / not allowed)."""
+        svc = os.environ.get("K_SERVICE")
+        if not svc:
+            return None
+        project, region = self._ids()
+        d = self._run_get("/v2/projects/%s/locations/%s/services/%s" % (
+            urllib.parse.quote(project, safe=""), urllib.parse.quote(region, safe=""), urllib.parse.quote(svc, safe="")))
+        hosts = self._hosts_of(d)
+        return hosts[0] if hosts else None
+
     def find_self(self):
         if self.self_host:
             return self.self_host
         svc = os.environ.get("K_SERVICE")
         if svc:
             try:
+                h = self.own_url()
+                if h:
+                    self.self_host = h
+                    return h
+            except Exception as e:
+                self.err = "cannot read the service URL from the Cloud Run API: %s" % explain_run_error(e)
+            try:                                  # fallback: the deterministic URL (service-PROJECTNUMBER.region.run.app)
                 num = metadata("project/numeric-project-id", timeout=2.0)
                 region = metadata("instance/region", timeout=2.0).rsplit("/", 1)[-1]
                 h = "%s-%s.%s.run.app" % (svc.lower(), num, region)
@@ -790,6 +846,64 @@ class Registry:
             except Exception as e:
                 self.err = "cannot work out this service's URL: %s" % e
         return self.self_host
+
+    def discover(self):
+        """Find this service's URL and every other Cloud Run service in the project that is a Saeka panel.
+        Panels answer /api/health with panel=saeka; anything else is ignored. Returns a report dict."""
+        rep = {"own": "", "scanned": 0, "found": [], "added": [], "error": ""}
+        try:
+            project, _region = self._ids()
+        except Exception as e:
+            rep["error"] = "not running on Google Cloud (no project id): %s" % e
+            return rep
+        try:
+            if os.environ.get("K_SERVICE"):
+                try:
+                    own = self.own_url()
+                    if own:
+                        self.self_host = own
+                except urllib.error.HTTPError:
+                    raise
+                except Exception:
+                    pass
+            rep["own"] = self.find_self()
+            services, tok = [], ""
+            for _ in range(5):                                   # at most 5 pages of 100 services
+                q = "pageSize=100" + ("&pageToken=" + urllib.parse.quote(tok, safe="") if tok else "")
+                d = self._run_get("/v2/projects/%s/locations/-/services?%s" % (urllib.parse.quote(project, safe=""), q))
+                services += [x for x in d.get("services", []) if isinstance(x, dict)]
+                tok = d.get("nextPageToken") or ""
+                if not tok:
+                    break
+        except Exception as e:
+            rep["error"] = explain_run_error(e)
+            return rep
+        rep["scanned"] = len(services)
+        cand = {}
+        for sv in services:
+            name = str(sv.get("name", ""))                       # projects/P/locations/R/services/NAME
+            for h in self._hosts_of(sv)[:1]:
+                if h != self.self_host:
+                    cand[h] = name.split("/")[-1]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            res = dict(zip(cand, ex.map(check_peer, cand)))
+        rep["found"] = sorted(h for h in cand if res[h]["up"])
+        now = int(time.time())
+
+        def put(sv):
+            for h in rep["found"]:
+                if h not in sv:
+                    info = Where._from_host(h) or {}
+                    sv[h] = {"host": h, "region": info.get("region", ""), "service": cand[h], "engine": "", "cred": "",
+                             "ts": now, "first": now, "manual": False, "discovered": True}
+                    rep["added"].append(h)
+            if not rep["added"]:
+                return False
+        try:
+            self.mutate(put)
+        except Exception as e:
+            rep["error"] = explain_gcs_error(e)
+        return rep
 
     def heartbeat(self, force=False):
         host = self.find_self()
@@ -1127,6 +1241,17 @@ class Handler(BaseHTTPRequestHandler):
             _fails.append(now)
             time.sleep(0.6)
             return self._json(401, {"ok": False, "error": "wrong key"})
+        if r == "/api/servers/discover":
+            if not self._authed():
+                return self._json(401, {"ok": False, "error": "locked"})
+            if not allow(("disc", ip), 6, 60):
+                return self._json(429, {"ok": False, "error": "slow down"})
+            REGISTRY.note_host(self._host())
+            rep = REGISTRY.discover()
+            try:
+                return self._json(200, dict(REGISTRY.listing(), ok=True, discover=rep))
+            except Exception as e:
+                return self._json(500, {"ok": False, "error": explain_gcs_error(e), "discover": rep})
         if r in ("/api/servers/add", "/api/servers/forget"):
             if not self._authed():
                 return self._json(401, {"ok": False, "error": "locked"})
@@ -1152,6 +1277,8 @@ class Handler(BaseHTTPRequestHandler):
                                      "flag": flag(""), "lat": None, "lon": None, "source": "none"}
         s["provider"] = provider
         s["host"] = self._host()
+        if REGISTRY.self_host:
+            s["url"] = "https://" + REGISTRY.self_host
         if full:
             s.update(service=os.environ.get("K_SERVICE"), revision=os.environ.get("K_REVISION"),
                      engine=ENGINE, ads_mode=os.environ.get("ADS_MODE", ""), node=STORE.iid,
@@ -1212,7 +1339,23 @@ def warmup():
         load_endpoints()
     except Exception as e:
         log("warmup:", e)
+    auto_discover()
     beat(first=True)
+
+
+def auto_discover():
+    """Once at startup on Cloud Run: learn the real URL and register the sibling panels in the project."""
+    if not (DISCOVER_ON and os.environ.get("K_SERVICE")):
+        return
+    try:
+        rep = REGISTRY.discover()
+        if rep["error"]:
+            log("discovery:", rep["error"])
+        else:
+            log("discovery: own url %s, %d service(s) scanned, %d panel(s) found, %d new" % (
+                rep["own"] or "?", rep["scanned"], len(rep["found"]), len(rep["added"])))
+    except Exception as e:
+        log("discovery:", e)
 
 
 def beat(first=False):
