@@ -55,6 +55,29 @@ button,input,select{font:inherit;color:inherit}
 .spin .tr{opacity:.2}.spin .ar{stroke-dasharray:22 80}
 @keyframes spin{to{transform:rotate(360deg)}}
 
+
+/* ---- tunnel logins ----------------------------------------------------- */
+.acct{margin-top:22px;border:1px solid var(--line-2);background:var(--ink-2,var(--ink-3));border-radius:3px}
+.acct[hidden],.btn[hidden]{display:none!important}
+.acct-h{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:14px 16px;border-bottom:1px solid var(--line)}
+.acct-h h3{margin:0 0 4px;font:600 10.5px/1 var(--ff-b);letter-spacing:.16em;text-transform:uppercase;color:var(--muted)}
+.acct-h p{margin:0;font:400 12.5px/1.45 var(--ff-b);color:var(--muted);max-width:62ch}
+.acct-h .btn{margin-left:auto}
+.acct-list{display:grid}
+.acct-row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,2.3fr) auto;gap:12px 16px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+.acct-row:last-child{border-bottom:0}
+.acct-row.sel{box-shadow:inset 3px 0 0 var(--amber)}
+.acct-who{display:flex;flex-direction:column;gap:4px;min-width:0}
+.acct-who b{text-transform:none;letter-spacing:0;font:600 14px/1.1 var(--ff-m);overflow:hidden;text-overflow:ellipsis}
+.acct-who small{font:500 11px/1 var(--ff-b);color:var(--muted)}
+.acct-kv{display:flex;flex-wrap:wrap;gap:8px}
+.acct-kv .btn{min-height:32px;padding:5px 10px;font:500 12px/1 var(--ff-m);max-width:100%}
+.acct-kv .btn span{text-transform:none;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-kv .btn i{font:600 10px/1 var(--ff-b);font-style:normal;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.acct-act{display:flex;gap:8px;justify-content:flex-end}
+.acct-empty{padding:18px 16px;font:400 13px/1.5 var(--ff-b);color:var(--muted)}
+@media(max-width:760px){.acct-row{grid-template-columns:1fr}.acct-act{justify-content:flex-start}.acct-h .btn{margin-left:0}}
+
 /* ---- top bar -------------------------------------------------------- */
 .top{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:18px;
   padding:12px var(--pad);background:var(--ink);border-bottom:1px solid var(--line)}
@@ -410,6 +433,13 @@ dialog.wide{width:min(720px,94vw)}
     <div id="accessBody" class="lock">
       <div id="unlocked" hidden>
         <div class="creds" id="creds"></div>
+        <div class="acct" id="acct" hidden>
+          <div class="acct-h">
+            <div><h3>Your logins</h3><p id="acctNote"></p></div>
+            <button class="btn pri" id="acctNew" type="button">Create random login</button>
+          </div>
+          <div class="acct-list" id="acctList"></div>
+        </div>
         <div class="live" id="liveLine"></div>
         <div class="bar">
           <label class="fld w2"><span>Server (Host header)</span>
@@ -878,6 +908,7 @@ function infoFor(ep, o) {
   const L = [['Protocol', net]];
   if (WSONLY[ep.family]) {
     L.push(['URL', 'wss://' + e.host + ep.path], ['Host', e.host], ['Path', ep.path]);
+    if (ep.family === 'ssh' && S.acctSel && S.ssh[0]) L.push(['Username', S.ssh[0].user], ['Password', S.ssh[0].password]);
   } else {
     L.push(['Address', e.addr], ['Port', e.port], ['Host', e.host], ['SNI', e.sni]);
     L.push(ep.network === 'grpc' ? ['Service name', ep.service] : ['Path', ep.path]);
@@ -907,6 +938,69 @@ function showQr(uri, title) {
   $('#qrCopy').onclick = e => copyWith(e.currentTarget, uri, 'link');
   $('#dlgQr').showModal();
 }
+
+/* ------------------------------------------------------------------ panel-made logins */
+function loadSel() { try { return localStorage.getItem('sp_login') || ''; } catch (e) { return ''; } }
+function saveSel(v) { try { v ? localStorage.setItem('sp_login', v) : localStorage.removeItem('sp_login'); } catch (e) { /* private mode */ } }
+S.acct = { enabled: false, users: [] }; S.acctSel = loadSel(); S.epsRaw = []; S.sshRaw = [];
+function applyCred() {                      /* the selected login replaces the deploy-time credentials everywhere */
+  let u = S.acctSel && S.acct.users.find(x => x.user === S.acctSel);
+  if (S.acctSel && !u && S.acct.enabled) { S.acctSel = ''; saveSel(''); }
+  u = S.acctSel && S.acct.users.find(x => x.user === S.acctSel);
+  S.eps = (S.epsRaw || []).map(e => {
+    if (!u || !e.cred) return e;
+    const c = Object.assign({}, e.cred);
+    if (e.family === 'vless' || e.family === 'vmess') c.id = u.uuid; else c.password = u.password;
+    return Object.assign({}, e, { cred: c });
+  });
+  S.ssh = u ? [{ user: u.user, password: u.password }] : (S.sshRaw || []);
+}
+let delArm = '';
+function renderAcct() {
+  const box = $('#acct'), a = S.acct;
+  box.hidden = !a.enabled;
+  if (!a.enabled) return;
+  $('#acctNote').innerHTML = esc(a.note || '') + (a.error ? '<br><span style="color:var(--verm)">' + esc(a.error) + '</span>' : '');
+  const list = a.users || [];
+  const head = '<div class="acct-empty">' + (list.length ? '' : 'No panel-made logins yet. Press <b>Create random login</b>: it gets a UUID for VLESS and VMess and a password for Trojan, Shadowsocks and SSH, and they all work on this server.') + '</div>';
+  const kv = (k, v, i) => '<button class="btn" type="button" data-cp="' + i + '" title="Copy ' + esc(k) + '"><i>' + esc(k) + '</i><span>' + esc(v) + '</span></button>';
+  const rows = list.map((u, i) => '<div class="acct-row' + (u.user === S.acctSel ? ' sel' : '') + '" data-u="' + esc(u.user) + '">' +
+    '<div class="acct-who"><b>' + esc(u.user) + '</b><small>' + (u.user === S.acctSel ? 'in use for the links above' : ago(Date.now() / 1000 - u.ts) + ' ago') + '</small></div>' +
+    '<div class="acct-kv">' + kv('uuid', u.uuid, i + ':uuid') + kv('password', u.password, i + ':pw') + kv('ssh', u.user + ':' + u.password, i + ':ssh') + '</div>' +
+    '<div class="acct-act"><button class="btn' + (u.user === S.acctSel ? '' : ' pri') + '" type="button" data-use="' + esc(u.user) + '">' + (u.user === S.acctSel ? 'Use default' : 'Use') + '</button>' +
+    '<button class="btn" type="button" data-del="' + esc(u.user) + '">' + (delArm === u.user ? 'Sure?' : 'Delete') + '</button></div></div>').join('');
+  const html = (list.length ? '' : head) + rows;
+  if ($('#acctList').dataset.sig === html + '|' + S.acctSel + delArm) return;
+  $('#acctList').dataset.sig = html + '|' + S.acctSel + delArm;
+  $('#acctList').innerHTML = html;
+  $$('[data-cp]', $('#acctList')).forEach(b => b.onclick = () => {
+    const [i, k] = b.dataset.cp.split(':'), u = list[+i];
+    copyWith(b, k === 'uuid' ? u.uuid : k === 'pw' ? u.password : u.user + ':' + u.password, k === 'uuid' ? 'UUID' : k === 'pw' ? 'password' : 'SSH login');
+  });
+  $$('[data-use]', $('#acctList')).forEach(b => b.onclick = () => {
+    S.acctSel = S.acctSel === b.dataset.use ? '' : b.dataset.use; saveSel(S.acctSel);
+    refreshCreds(); toast(S.acctSel ? 'Links now use ' + S.acctSel : 'Links use the default credentials');
+  });
+  $$('[data-del]', $('#acctList')).forEach(b => b.onclick = async () => {
+    if (delArm !== b.dataset.del) { delArm = b.dataset.del; renderAcct(); setTimeout(() => { if (delArm === b.dataset.del) { delArm = ''; renderAcct(); } }, 3000); return; }
+    delArm = ''; b.disabled = true;
+    const r = await api('/api/accounts/delete', { user: b.dataset.del }, 20000);
+    if (r.ok && r.data) { S.acct = r.data; if (S.acctSel === b.dataset.del) { S.acctSel = ''; saveSel(''); } refreshCreds(); toast('Login deleted'); }
+    else { toast((r.data && r.data.error) || 'Could not delete', true); renderAcct(); }
+  });
+}
+function refreshCreds() { applyCred(); S.sig = ''; renderCreds(); renderTickets(); renderBoard(); renderAcct(); }
+$('#acctNew').addEventListener('click', async ev => {
+  const b = ev.currentTarget, html = b.innerHTML; b.disabled = true; b.innerHTML = SPIN + ' Creating';
+  try {
+    const r = await api('/api/accounts/create', { count: 1 }, 30000);
+    if (r.ok && r.data && r.data.created && r.data.created[0]) {
+      S.acct = r.data; S.acctSel = r.data.created[0].user; saveSel(S.acctSel); refreshCreds();
+      toast('Login ' + S.acctSel + ' created - links now use it');
+    } else toast((r.data && r.data.error) || 'Could not create a login (HTTP ' + r.status + ')', true);
+  } catch (e) { toast('Could not reach the panel. Check your connection.', true); }
+  b.innerHTML = html; b.disabled = false;
+});
 
 /* ------------------------------------------------------------------ access section */
 function setLocked(locked) {
@@ -965,7 +1059,7 @@ function statusLine(e) {
 }
 function renderTickets() {
   const list = shown(), o = S.opts;
-  const sig = JSON.stringify([list.map(e => e.tag), o, S.eps.length, S.server && S.server.region]);
+  const sig = JSON.stringify([list.map(e => e.tag), o, S.eps.length, S.server && S.server.region, S.acctSel]);
   const box = $('#tix');
   if (sig !== S.sig) {
     S.sig = sig;
@@ -1054,6 +1148,7 @@ function onPublic(d) {
   const wasAuthed = S.authed;
   if (d.server) S.server = Object.assign({}, S.server && S.server.engine ? S.server : {}, d.server);
   S.authed = !!d.authed;
+  S.open = !!d.open; $('#btnLock').hidden = S.open;
   if (!S.authed && wasAuthed) { setLocked(true); toast('Session ended - unlock again', true); }
   renderServer(S.server);
   renderStats(d.stats);
@@ -1065,12 +1160,13 @@ async function loadDetail() {
     const r = await api('/api/server');
     if (r.status === 401) { S.authed = false; setLocked(true); renderFeed(); return; }
     if (!r.ok || !r.data) throw new Error('detail ' + r.status);
-    const d = r.data, first = !S.eps.length;
-    S.eps = d.endpoints || []; S.cfg = d.config; S.ssh = d.ssh_users || [];
+    const d = r.data, first = !S.epsRaw.length;
+    S.epsRaw = d.endpoints || []; S.cfg = d.config; S.sshRaw = d.ssh_users || []; S.acct = d.accounts || { enabled: false, users: [] };
+    applyCred();
     S.server = d.server; S.authed = true;
     if (S.opts) setCdn(d.server && d.server.cdn);
     if (!S.opts) { S.opts = loadOpts(); setCdn(d.server && d.server.cdn); syncInputs(); }
-    setLocked(false); renderServer(S.server); renderCreds(); renderLiveLine(); renderFilters(); renderTickets(); renderBoard();
+    setLocked(false); renderServer(S.server); renderCreds(); renderLiveLine(); renderFilters(); renderTickets(); renderBoard(); renderAcct();
     if (first) { document.dispatchEvent(new Event('unlocked')); setTimeout(testEdge, 900); setTimeout(() => scanServers(true), 1500); }
   } catch (e) { /* the pulse loop reports connectivity; keep last data */ }
 }
@@ -1254,7 +1350,7 @@ function openLogin() { $('#loginErr').textContent = ''; $('#keyIn').value = ''; 
 $('#btnLock').addEventListener('click', async () => {
   if (!S.authed) return openLogin();
   await api('/api/logout', {});
-  S.authed = false; S.eps = []; S.sig = ''; S.feedSig = ''; setLocked(true); renderFeed(); Globe.setVisitors([]);
+  S.authed = false; S.eps = []; S.epsRaw = []; S.sig = ''; S.feedSig = ''; setLocked(true); renderFeed(); Globe.setVisitors([]);
   S.server = Object.assign({}, S.server, { engine: undefined });
   renderServer(S.server); toast('Locked');
 });

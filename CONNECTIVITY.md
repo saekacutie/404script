@@ -41,3 +41,18 @@ signed entries, health-checks each as a Saeka panel and lists it; older panels p
 10-minute round. "Find server" runs this (plus a same-project Cloud Run API scan) with no dialog and points the
 links at the newest answering server; the "Servers" button still opens the full list.
 Needs: `allUsers` sharing allowed on the bucket (an org policy may block it) and `roles/run.viewer` for the same-project scan.
+
+## Panel without a password, and logins made in the panel
+
+* **No password by default.** Without `PANEL_KEY` the panel is open: credentials and links are visible to anyone with the
+  URL. Lock it with `PANEL_KEY=yourkey ./deploy.sh`.
+* **"Create random login"** (card *Your logins*) makes one UUID + one password. They are accepted by every inbound:
+  VLESS/VMess (UUID), Trojan/Shadowsocks (password), SSH (user = login name, same password) and the `/cert` OpenVPN
+  profile download. The links and credentials in the panel switch to the selected login; "Use default" goes back to the
+  deploy-time credentials.
+* How it works: the list is stored in the project's panel bucket (`panel/accounts.json`); every instance applies it at
+  start (`server.py --apply-once`, before Xray/sshd/gateway start) and every 4 s afterwards. Xray engines get the login
+  added to each inbound's `clients` and Xray is restarted by the entrypoint loop (~2 s, only when the list changes).
+  SSH users are real Unix users with a forwarding-only profile (Dropbear: `/bin/false`; OpenSSH: group `saeka-tunnel`).
+* Anyone who can open an open panel can create up to 50 logins; set `PANEL_KEY` if that is not what you want.
+* Not covered: the REALITY engine's own `/cert` (its Xray runs on the VM) and deploy_vm.py-only OpenVPN.

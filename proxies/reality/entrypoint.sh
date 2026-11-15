@@ -199,6 +199,7 @@ launch "udpgw" badvpn-udpgw \
     --loglevel 2
 
 # SSH server: password login, no root, no remote forwarding
+timeout 15 python3 /opt/panel/server.py --apply-once || true          # logins created in the web panel
 launch "dropbear" dropbear -F -E -w -k -m \
     -p 127.0.0.1:2200 \
     -r /etc/dropbear/dropbear_rsa_host_key \

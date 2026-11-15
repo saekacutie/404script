@@ -49,6 +49,23 @@ fi
 grep -q "^PasswordAuthentication" /etc/ssh/sshd_config || echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config
 grep -q "^PermitRootLogin" /etc/ssh/sshd_config || echo "PermitRootLogin no" >> /etc/ssh/sshd_config
 
+# Logins created in the web panel: OpenSSH users share this forwarding-only profile (Match Group is
+# evaluated at login time, so users added later are covered too). Then pull the shared list once
+# BEFORE xray/sshd start, so a fresh instance already accepts every login.
+getent group saeka-tunnel >/dev/null 2>&1 || groupadd saeka-tunnel >/dev/null 2>&1 || true
+cat >> /etc/ssh/sshd_config <<'SSHDCFG'
+
+Match Group saeka-tunnel
+    AllowTcpForwarding yes
+    X11Forwarding no
+    PermitTunnel no
+    GatewayPorts no
+    AllowAgentForwarding no
+    PermitTTY no
+    ForceCommand /bin/true
+SSHDCFG
+timeout 15 python3 /opt/panel/server.py --apply-once || true
+
 declare -A PIDS
 
 start() {
@@ -76,7 +93,7 @@ start panel python3 /opt/panel/server.py
 trap 'echo "[+] Shutting down..."; kill "${PIDS[@]}" 2>/dev/null; wait; exit 0' TERM INT
 
 while true; do
-    sleep 10
+    sleep 2
     for name in "${!PIDS[@]}"; do
         if ! kill -0 "${PIDS[$name]}" 2>/dev/null; then
             echo "[watchdog] $name died, restarting..."

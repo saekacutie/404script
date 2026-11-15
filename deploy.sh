@@ -773,23 +773,22 @@ setup_panel() {
     echo -e "  ${CYAN}==================================================${RESET}"
     echo -e "  ${GREEN}                  WEB PANEL${RESET}"
     echo -e "  ${CYAN}==================================================${RESET}"
-    PANEL_KEY="${PANEL_KEY:-}"
+    # No password by default: the panel is open. Lock it with `PANEL_KEY=... ./deploy.sh`.
+    PANEL_KEY=$(printf '%s' "${PANEL_KEY:-}" | tr -dc 'A-Za-z0-9_-')
     if [ -z "$PANEL_KEY" ]; then
-        read -r -p "$(echo -e "  ${CYAN}Panel access key (blank = auto-generate): ${RESET}")" PANEL_KEY_IN
-        PANEL_KEY=$(printf '%s' "$PANEL_KEY_IN" | tr -dc 'A-Za-z0-9_-')
+        echo -e "  ${YELLOW}Panel: no password (open). Anyone with the URL can see the credentials and create logins.${RESET}"
+        echo -e "  ${YELLOW}       To lock it, run again with  PANEL_KEY=yourkey ./deploy.sh${RESET}"
     fi
-    if [ -z "$PANEL_KEY" ]; then
-        PANEL_KEY=$( (openssl rand -hex 8 2>/dev/null || date +%s%N | sha256sum) | tr -dc 'a-f0-9' | cut -c1-16 || true)
-    fi
+
     # ---- Broadcast code: lets panels in DIFFERENT projects / accounts find each other.
     # Every deploy that uses the same code publishes its URL into one shared bucket whose name is
     # derived from the code; a later deploy (new account, new project) reads it and learns the URLs.
     BROADCAST_CODE=$(printf '%s' "${BROADCAST_CODE:-}" | tr -dc 'A-Za-z0-9_-')
     if [ -z "$BROADCAST_CODE" ]; then
-        read -r -p "$(echo -e "  ${CYAN}Broadcast code - use the SAME on every deploy, any project (blank = same as access key): ${RESET}")" BC_IN
+        read -r -p "$(echo -e "  ${CYAN}Broadcast code - use the SAME on every deploy, any project (blank = make a new one): ${RESET}")" BC_IN
         BROADCAST_CODE=$(printf '%s' "$BC_IN" | tr -dc 'A-Za-z0-9_-')
     fi
-    [ -n "$BROADCAST_CODE" ] || BROADCAST_CODE="$PANEL_KEY"
+    [ -n "$BROADCAST_CODE" ] || BROADCAST_CODE=$( (openssl rand -hex 8 2>/dev/null || date +%s%N | sha256sum) | tr -dc 'a-f0-9' | cut -c1-16 || true)
     BEACON_BUCKET="saeka-bc-$(printf '%s' "saeka-beacon/v1:${BROADCAST_CODE}" | sha256sum | cut -c1-24)"
     beacon_http() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://storage.googleapis.com/storage/v1/b/${BEACON_BUCKET}/o?maxResults=1" 2>/dev/null || true; }
     BEACON_STATE=$(beacon_http)
@@ -982,12 +981,12 @@ elif [ "$PROXY_ENV" == "reality" ]; then
     fi
 else
     setup_panel
-    ENV_VARS="ADS_MODE=${ADS_MODE},PANEL_KEY=${PANEL_KEY},PANEL_BUCKET=${PANEL_BUCKET},PANEL_OBJECT=${PANEL_OBJECT},PANEL_BROADCAST_CODE=${BROADCAST_CODE}"
+    ENV_VARS="ADS_MODE=${ADS_MODE}${PANEL_KEY:+,PANEL_KEY=${PANEL_KEY}},PANEL_BUCKET=${PANEL_BUCKET},PANEL_OBJECT=${PANEL_OBJECT},PANEL_BROADCAST_CODE=${BROADCAST_CODE}"
 fi
 if [ "$STANDALONE" -eq 1 ]; then
     # SSH / OVPN / REALITY engines carry the panel too (run.app opens it in a browser).
     setup_panel
-    ENV_VARS="${ENV_VARS}@PANEL_KEY=${PANEL_KEY}@PANEL_BUCKET=${PANEL_BUCKET}@PANEL_OBJECT=${PANEL_OBJECT}@PANEL_BROADCAST_CODE=${BROADCAST_CODE}"
+    ENV_VARS="${ENV_VARS}${PANEL_KEY:+@PANEL_KEY=${PANEL_KEY}}@PANEL_BUCKET=${PANEL_BUCKET}@PANEL_OBJECT=${PANEL_OBJECT}@PANEL_BROADCAST_CODE=${BROADCAST_CODE}"
 fi
 
 # --allow-unauthenticated makes the service public by granting allUsers the
@@ -1185,7 +1184,11 @@ except Exception: pass' 2>/dev/null || true)
         echo -e "  ${CYAN}SERVERS    ${GREEN}${REGISTRY_COUNT} panel server(s) registered in this project - use \"Find server\" in the panel${RESET}"
     fi
     echo -e "  ${CYAN}BROADCAST  ${GREEN}${BROADCAST_CODE}${RESET}   ${YELLOW}(enter this same code when you deploy in another project/account)${RESET}"
-    echo -e "  ${CYAN}ACCESS KEY ${GREEN}${PANEL_KEY}${RESET}   ${YELLOW}(save it - needed to unlock credentials)${RESET}"
+    if [ -n "$PANEL_KEY" ]; then
+        echo -e "  ${CYAN}ACCESS KEY ${GREEN}${PANEL_KEY}${RESET}   ${YELLOW}(save it - needed to unlock credentials)${RESET}"
+    else
+        echo -e "  ${CYAN}ACCESS     ${GREEN}open - no password${RESET}   ${YELLOW}(use \"Create random login\" in the panel for UUID/password/SSH logins)${RESET}"
+    fi
     if [ "$PANEL_UP" = "yes" ]; then
         echo -e "  ${CYAN}STATUS     ${GREEN}panel is answering${RESET}"
     else

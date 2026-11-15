@@ -11,6 +11,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import json
 import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,7 +90,7 @@ def load_profile():
     return text.encode()
 
 
-def load_users():
+def _env_users():
     # SSH_USERS is the canonical deploy.sh variable. OVPN_USERS is supported
     # for deploy_vm.py-only deployments. Do not concatenate both lists: that
     # could unexpectedly authorize credentials from an unrelated deployment.
@@ -115,6 +116,30 @@ def load_users():
         user, sep, password = pair.strip().partition(":")
         if sep and user and password:
             users[user] = password
+    return users
+
+
+DYN_FILE = os.environ.get("SAEKA_DYN_USERS", "/tmp/saeka-users.json")
+
+
+def dynamic_users():
+    """Logins created in the panel: {user: "$6$..." hash}, written by panel/server.py (re-read on every request)."""
+    out = {}
+    try:
+        with open(DYN_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        for user, hashed in (data.items() if isinstance(data, dict) else ()):
+            if isinstance(user, str) and isinstance(hashed, str) and user and hashed.startswith("$6$"):
+                out[user] = hashed
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def load_users():
+    """Deploy-time users plus the ones created in the panel (deploy-time wins on a name clash)."""
+    users = dynamic_users()
+    users.update(_env_users())
     return users
 
 

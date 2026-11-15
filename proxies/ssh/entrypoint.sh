@@ -118,5 +118,7 @@ echo "[+] Starting watchdog..."
 
 wait_port 2200 || true
 export GATEWAY_DEFAULT=ssh SSH_TARGET=127.0.0.1:2200 OVPN_UPSTREAM_HOST OVPN_UPSTREAM_PORT
+# pick up logins created in the web panel before the first tunnel can arrive
+timeout 15 python3 /opt/panel/server.py --apply-once || true
 echo "[+] Starting gateway on :${PORT:-8080}..."
 exec python3 -u /opt/gateway.py

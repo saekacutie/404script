@@ -453,5 +453,200 @@ class T(unittest.TestCase):
             os.environ.clear(); os.environ.update(saved[2]); server._cfg_cache.update(mtime=None, data=None)
 
 
+
+class FakeGCS3(FakeGCS):
+    obj, gen = None, 0
+    lock = threading.Lock()
+
+
+class FakeMachine:
+    """A pretend /etc/passwd + shadow so Accounts.apply can be checked without touching the real system."""
+    def __init__(self, existing=("root", "saeka")):
+        self.users = {u: "!" for u in existing}
+        self.cmds = []
+
+    def run(self, cmd, **kw):
+        self.cmds.append(cmd)
+        if cmd[0] == "useradd":
+            self.users[cmd[-1]] = cmd[cmd.index("-p") + 1]
+        elif cmd[0] == "usermod":
+            self.users[cmd[-1]] = cmd[2]
+        elif cmd[0] == "userdel":
+            self.users.pop(cmd[-1], None)
+        import subprocess
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    def attach(self, acct, tmp):
+        acct.system, acct.enabled = True, True
+        acct._system_has = lambda n: n in self.users
+        acct._shadow_hash = lambda n: self.users.get(n)
+        acct.dyn_file = os.path.join(tmp, "dyn.json"); acct.managed_file = os.path.join(tmp, "managed.json")
+        acct._run = self.run
+        acct.restarts = 0
+        acct.restart_xray = lambda: setattr(acct, "restarts", acct.restarts + 1)
+        return acct
+
+
+class AccountsTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = (dict(os.environ), None, server.os.geteuid, server.shutil.which, server.ENGINE)
+        server.os.geteuid = lambda: 0
+        server.shutil.which = lambda n: "/usr/sbin/" + n
+
+    def tearDown(self):
+        os.environ.clear(); os.environ.update(self.saved[0])
+        server.os.geteuid, server.shutil.which, server.ENGINE = self.saved[2:]
+
+    def make(self, port, machine):
+        os.environ.update(PANEL_ENGINE="ssh", SSH_USERS="saeka:pw")
+        st = self._store(port)
+        a = machine.attach(server.Accounts(st), tempfile.mkdtemp())
+        return a
+
+    def _store(self, port):
+        os.environ["PANEL_BUCKET"] = "b"; os.environ["PANEL_GCS_TOKEN"] = "t"
+        os.environ["PANEL_GCS_ENDPOINT"] = "http://127.0.0.1:%d" % port
+        return server.Store()
+
+    def test_created_logins_become_real_accounts_on_every_instance(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeGCS3); FakeGCS3.obj, FakeGCS3.gen = None, 0
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        m1, m2 = FakeMachine(), FakeMachine()
+        a1, a2 = self.make(srv.server_port, m1), self.make(srv.server_port, m2)
+        made = a1.create(2)
+        self.assertEqual(len(made), 2)
+        for x in made:
+            self.assertRegex(x["user"], r"^[a-z][a-z0-9]{7}$"); self.assertEqual(len(x["password"]), 12)
+            self.assertRegex(x["uuid"], r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+            self.assertIn(x["user"], m1.users)                                   # created at once on this instance
+            self.assertTrue(m1.users[x["user"]].startswith("$6$"))              # stored hashed, never plain
+            self.assertNotIn(x["password"], " ".join(map(str, m1.users.values())))
+        self.assertNotEqual(made[0]["user"], made[1]["user"])
+        self.assertFalse(any(x["user"] in m2.users for x in made))              # other instance has not synced yet
+        a2.sync()                                                               # ...its next 4-second round
+        for x in made:
+            self.assertEqual(m2.users[x["user"]], m1.users[x["user"]])          # same password works everywhere
+        # the password really is the one shown in the panel: /cert (Basic auth) accepts it, a wrong one is refused
+        import base64
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "proxies", "common"))
+        import cert_server
+        os.environ["SAEKA_DYN_USERS"] = a2.dyn_file; cert_server.DYN_FILE = a2.dyn_file
+        for env in ("SSH_USERS", "SSH_USERS_HASHED", "CERT_USERS_HASHED", "OVPN_USERS"): os.environ.pop(env, None)
+        hdr = lambda u, p: "Basic " + base64.b64encode(("%s:%s" % (u, p)).encode()).decode()
+        users = cert_server.load_users()
+        self.assertTrue(cert_server.check_auth(hdr(made[0]["user"], made[0]["password"]), users))
+        self.assertFalse(cert_server.check_auth(hdr(made[0]["user"], "nope"), users))
+        # deleting removes it everywhere after the next sync
+        a1.delete(made[0]["user"]); a2.sync()
+        self.assertNotIn(made[0]["user"], m1.users); self.assertNotIn(made[0]["user"], m2.users)
+        self.assertIn(made[1]["user"], m2.users)
+        self.assertNotIn("saeka", [c[-1] for c in m1.cmds if c[0] == "userdel"])  # deploy-time users are never touched
+        listing = a1.listing()
+        self.assertEqual([u["user"] for u in listing["users"]], [made[1]["user"]])
+        self.assertEqual(listing["users"][0]["password"], made[1]["password"])
+
+    def test_panel_crypt_matches_the_sha_crypt_spec(self):
+        self.assertEqual(server.sha512_crypt(b"Hello world!", "$6$saltstring"),
+                         "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1")
+
+    def test_xray_inbounds_get_the_new_uuid_and_passwords(self):
+        """Every VLESS/VMess/Trojan/Shadowsocks inbound accepts the panel-made login; saeka stays; Xray reloads only on change."""
+        import shutil as sh
+        server.ENGINE = "openresty"
+        os.environ.pop("PANEL_BUCKET", None)
+        m = FakeMachine()
+        a = m.attach(server.Accounts(server.Store()), tempfile.mkdtemp()); a.file = os.path.join(tempfile.mkdtemp(), "a.json")
+        a.xray_config = os.path.join(tempfile.mkdtemp(), "config.json")
+        sh.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common", "config-noads.json"), a.xray_config)
+        before = json.load(open(a.xray_config))
+        made = a.create(1)[0]
+        cfg = json.load(open(a.xray_config))
+        self.assertEqual(a.restarts, 1)
+        seen = set()
+        for ib in cfg["inbounds"]:
+            if ib["protocol"] not in ("vless", "vmess", "trojan", "shadowsocks"):
+                continue
+            cl = ib["settings"]["clients"]
+            old = [b for b in before["inbounds"] if b["tag"] == ib["tag"]][0]["settings"]["clients"]
+            self.assertEqual(cl[0], old[0])                                  # the deploy-time "saeka" client is untouched
+            mine = [c for c in cl if str(c.get("email", "")).endswith(server.XRAY_TAG)]
+            self.assertEqual(len(mine), 1)
+            if ib["protocol"] in ("vless", "vmess"):
+                self.assertEqual(mine[0]["id"], made["uuid"])
+            else:
+                self.assertEqual(mine[0]["password"], made["password"])
+                if ib["protocol"] == "shadowsocks": self.assertEqual(mine[0]["method"], "aes-256-gcm")
+            seen.add(ib["protocol"])
+        self.assertEqual(seen, {"vless", "vmess", "trojan", "shadowsocks"})
+        self.assertEqual(cfg["inbounds"][-1]["protocol"], "dokodemo-door")   # SSH-over-WS inbound still there
+        a.sync()                                                             # nothing changed -> no reload
+        self.assertEqual(a.restarts, 1)
+        a.sync(restart=False)                                                # entrypoint pre-start apply never reloads
+        self.assertEqual(a.restarts, 1)
+        a.delete(made["user"])
+        self.assertEqual(a.restarts, 2)
+        self.assertEqual(json.load(open(a.xray_config)), before)             # back to exactly the original config
+        # OpenSSH engines: the SSH user is created with the tunnel shell, not Dropbear's
+        a.create(1)
+        self.assertTrue(any(c[0] == "useradd" and "/usr/sbin/nologin" in c for c in m.cmds))
+
+    def test_never_takes_over_an_existing_system_user_and_respects_limits(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeGCS3); FakeGCS3.obj, FakeGCS3.gen = None, 0
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        m = FakeMachine(existing=("root", "saeka", "victim01"))
+        a = self.make(srv.server_port, m)
+        # a doc entry that collides with a real system user is not applied (and root/saeka cannot be deleted via the panel)
+        a.mutate(lambda u: u.update({"victim01": {"pw": "x" * 12, "salt": "abc", "ts": 1}}))
+        a.sync()
+        self.assertEqual(m.users["victim01"], "!")
+        self.assertIn("already exists", a.sys_err)
+        for bad in ("root", "saeka", "../x", ""):
+            with self.assertRaises(ValueError): a.delete(bad)
+        with self.assertRaises(ValueError): a.create(server.MAX_ACCOUNTS + 1)
+
+    def test_local_mode_and_unsupported_engine(self):
+        os.environ.pop("PANEL_BUCKET", None); os.environ["PANEL_ENGINE"] = "ssh"
+        st = server.Store(); self.assertEqual(st.mode, "local")
+        a = FakeMachine().attach(server.Accounts(st), tempfile.mkdtemp()); a.file = os.path.join(tempfile.mkdtemp(), "a.json")
+        self.assertEqual(len(a.create(1)), 1)
+        self.assertIn("this instance only", a.listing()["note"])
+        a.enabled = False
+        with self.assertRaises(ValueError): a.create(1)
+
+    def test_http_flow_with_no_password(self):
+        """No PANEL_KEY: no login, everything works; with a key set, the same calls are refused until login."""
+        import http.client
+        os.environ.pop("PANEL_BUCKET", None)
+        m = FakeMachine()
+        acct = m.attach(server.Accounts(server.Store()), tempfile.mkdtemp()); acct.file = os.path.join(tempfile.mkdtemp(), "a.json")
+        saved = (server.ACCOUNTS, server.OPEN, server.ENGINE)
+        server.ACCOUNTS, server.OPEN = acct, True
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        def call(method, path, body=None):
+            c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            c.request(method, path, json.dumps(body) if body is not None else None, {"X-Panel": "1", "Content-Type": "application/json"})
+            r = c.getresponse(); return r.status, json.loads(r.read() or b"{}")
+        try:
+            st, d = call("GET", "/api/public"); self.assertTrue(d["open"]); self.assertTrue(d["authed"])
+            st, d = call("POST", "/api/accounts/create", {"count": 1}); self.assertEqual(st, 200)
+            self.assertEqual(len(d["created"]), 1); u = d["created"][0]
+            self.assertIn(u["user"], m.users)
+            st, d = call("GET", "/api/server"); self.assertEqual(st, 200)
+            self.assertEqual([x["user"] for x in d["accounts"]["users"]], [u["user"]])
+            st, d = call("POST", "/api/accounts/delete", {"user": "root"}); self.assertEqual(st, 400)
+            st, d = call("POST", "/api/accounts/delete", {"user": u["user"]}); self.assertEqual(st, 200)
+            self.assertNotIn(u["user"], m.users)
+            server.OPEN = False                                              # a key IS configured -> locked again
+            self.assertEqual(call("POST", "/api/accounts/create", {})[0], 401)
+            self.assertEqual(call("GET", "/api/server")[0], 401)
+            self.assertFalse(call("GET", "/api/public")[1]["authed"])
+        finally:
+            server.ACCOUNTS, server.OPEN, server.ENGINE = saved
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

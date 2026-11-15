@@ -17,7 +17,7 @@ What it does
   * counts visits / online visitors; totals are persisted in a GCS object
     (PANEL_BUCKET, optimistic concurrency so several Cloud Run instances can
     share one counter) or a local file when no bucket is configured
-  * secrets (credentials, visitor locations) only after login with PANEL_KEY
+  * secrets (credentials, visitor locations) only after login with PANEL_KEY (when one is set; without it the panel is open)
 """
 import base64
 import gzip
@@ -28,14 +28,17 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1221,14 +1224,376 @@ REGISTRY = Registry(STORE)
 # auth
 # --------------------------------------------------------------------------
 PANEL_KEY = os.environ.get("PANEL_KEY", "").strip()
-if not PANEL_KEY:
-    PANEL_KEY = secrets.token_urlsafe(9)
-    log("PANEL_KEY was not set - generated one for this instance: %s" % PANEL_KEY)
-    log("(set PANEL_KEY at deploy time so every Cloud Run instance shares it)")
+OPEN = not PANEL_KEY          # no key configured = no password: everything is visible and usable
+if OPEN:
+    PANEL_KEY = secrets.token_urlsafe(18)      # unguessable; only signs sessions, nobody is asked for it
+    log("PANEL_KEY not set - the panel is OPEN (no password). Set PANEL_KEY at deploy time to lock it.")
 SECRET = hashlib.sha256(b"saeka-panel/v1:" + PANEL_KEY.encode()).digest()
 _fails = deque(maxlen=200)
 _rl = {}
 _rl_lock = threading.Lock()
+
+
+# --------------------------------------------------------------------------
+# Panel-made logins. Random user + password created in the UI become REAL accounts:
+#   * SSH / REALITY engines: a locked-down Unix user (shell /bin/false) that Dropbear accepts
+#   * every engine with /cert: also accepted by the OpenVPN profile download
+# The list lives in the shared bucket (one object per project), and every instance re-applies it
+# every few seconds, so a login created on one instance works on all of them and survives restarts.
+# Without a bucket it is kept per instance (a local file) - fine with max-instances 1.
+# --------------------------------------------------------------------------
+XRAY_ENGINES = ("openresty", "haproxy", "caddy", "envoy", "h2o", "traefik")
+ACCOUNT_ENGINES = ("ssh", "reality", "ovpn") + XRAY_ENGINES
+XRAY_TAG = "@sp.saeka"          # marks the Xray clients the panel manages; deploy-time clients are never touched
+TUNNEL_GROUP = "saeka-tunnel"   # OpenSSH engines: Match Group in sshd_config gives these users the forwarding-only profile
+MAX_ACCOUNTS = 50
+USER_RE = re.compile(r"^[a-z][a-z0-9]{5,15}$")
+PW_ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+RESERVED = {"root", "admin", "administrator", "daemon", "bin", "sys", "nobody", "dropbear", "sshd", "www", "panel", "saeka"}
+
+
+# SHA-512 crypt ($6$) in pure Python (same code as proxies/common/cert_server.py): no openssl/crypt module needed.
+_B64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_ORDER = ((0, 21, 42), (22, 43, 1), (44, 2, 23), (3, 24, 45), (25, 46, 4), (47, 5, 26), (6, 27, 48),
+          (28, 49, 7), (50, 8, 29), (9, 30, 51), (31, 52, 10), (53, 11, 32), (12, 33, 54), (34, 55, 13),
+          (56, 14, 35), (15, 36, 57), (37, 58, 16), (59, 17, 38), (18, 39, 60), (40, 61, 19), (62, 20, 41))
+
+
+def sha512_crypt(password, setting):
+    """Return the $6$ hash of `password` (bytes) for `setting` ('$6$[rounds=N$]salt[$...]'), or None."""
+    if not setting.startswith("$6$"):
+        return None
+    rest = setting[3:]
+    rounds, custom = 5000, False
+    if rest.startswith("rounds="):
+        value, _, rest = rest[7:].partition("$")
+        if not value.isdigit():
+            return None
+        rounds, custom = min(max(int(value), 1000), 999999999), True
+    salt = rest.split("$", 1)[0][:16].encode()
+    n = len(password)
+    b = hashlib.sha512(password + salt + password).digest()
+    a = hashlib.sha512(password + salt + (b * (n // 64 + 1))[:n])
+    i = n
+    while i:
+        a.update(b if i & 1 else password)
+        i >>= 1
+    ad = a.digest()
+    p = (hashlib.sha512(password * n).digest() * (n // 64 + 1))[:n]
+    s = (hashlib.sha512(salt * (16 + ad[0])).digest() * (len(salt) // 64 + 1))[:len(salt)]
+    c = ad
+    for r in range(rounds):
+        h = hashlib.sha512()
+        h.update(p if r & 1 else c)
+        if r % 3:
+            h.update(s)
+        if r % 7:
+            h.update(p)
+        h.update(c if r & 1 else p)
+        c = h.digest()
+    out = []
+    for x, y, z in _ORDER:
+        v = (c[x] << 16) | (c[y] << 8) | c[z]
+        out.extend(_B64[(v >> (6 * k)) & 63] for k in range(4))
+    v = c[63]
+    out.extend(_B64[(v >> (6 * k)) & 63] for k in range(2))
+    return "$6$%s%s$%s" % ("rounds=%d$" % rounds if custom else "", salt.decode(), "".join(out))
+
+
+def _crypt():
+    return sha512_crypt
+
+
+class Accounts:
+    def __init__(self, store):
+        self.store = store
+        self.lock = threading.RLock()
+        self.bucket = os.environ.get("PANEL_ACCOUNTS_BUCKET", "").strip() or store.bucket
+        self.obj = os.environ.get("PANEL_ACCOUNTS_OBJECT", "panel/accounts.json")
+        self.file = os.environ.get("PANEL_ACCOUNTS_FILE", "/tmp/saeka-panel-accounts.json")
+        self.dyn_file = os.environ.get("SAEKA_DYN_USERS", "/tmp/saeka-users.json")
+        self.managed_file = os.environ.get("PANEL_MANAGED_FILE", "/tmp/saeka-managed-users.json")
+        self.mode = "gcs" if self.bucket else "local"
+        self.enabled = ENGINE in ACCOUNT_ENGINES
+        self.system = ENGINE in ("ssh", "reality") + XRAY_ENGINES      # Dropbear (ssh, reality) or OpenSSH (Xray engines)
+        self.dropbear = ENGINE in ("ssh", "reality")
+        self.xray_config = XRAY_CONFIG
+        self._run = subprocess.run
+        self.err = ""
+        self.sys_err = ""
+        self.synced = 0.0
+        self.users = {}
+
+    # ---- storage: GCS object with a generation precondition, or a local file
+    def _read(self):
+        if self.mode == "gcs":
+            url = "%s/storage/v1/b/%s/o/%s?alt=media" % (
+                self.store.gcs_base, urllib.parse.quote(self.bucket, safe=""), urllib.parse.quote(self.obj, safe=""))
+            try:
+                with self.store._gcs_req(url) as r:
+                    return json.loads(r.read().decode()), int(r.headers.get("x-goog-generation", "0") or 0)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return {}, 0
+                raise
+        try:
+            with open(self.file, "r", encoding="utf-8") as fh:
+                return json.load(fh), 0
+        except Exception:
+            return {}, 0
+
+    def _write(self, data, gen):
+        if self.mode == "gcs":
+            url = "%s/upload/storage/v1/b/%s/o?uploadType=media&name=%s&ifGenerationMatch=%d" % (
+                self.store.gcs_base, urllib.parse.quote(self.bucket, safe=""), urllib.parse.quote(self.obj, safe=""), gen)
+            with self.store._gcs_req(url, json.dumps(data).encode(), "application/json"):
+                return
+        write_private(self.file, json.dumps(data))
+
+    @staticmethod
+    def _norm(d):
+        out = {}
+        for u, e in ((d or {}).get("users") or {}).items():
+            if isinstance(e, dict) and USER_RE.match(str(u)) and isinstance(e.get("pw"), str) and e.get("salt"):
+                out[u] = {"pw": e["pw"], "salt": str(e["salt"]), "ts": int(e.get("ts") or 0),
+                          "id": str(e.get("id") or uuid.uuid5(uuid.NAMESPACE_DNS, "saeka-panel:%s:%s" % (u, e["salt"])))}
+        return {"v": 1, "users": out}
+
+    def mutate(self, fn):
+        with self.lock:
+            for _ in range(8):
+                raw, gen = self._read()
+                doc = self._norm(raw)
+                if fn(doc["users"]) is False:
+                    return doc
+                try:
+                    self._write(doc, gen)
+                    return doc
+                except urllib.error.HTTPError as e:
+                    if e.code != 412:
+                        raise
+            raise RuntimeError("could not save the logins (kept losing a race with another instance)")
+
+    # ---- public operations
+    def create(self, count=1):
+        if not self.enabled:
+            raise ValueError("this server type has no tunnel logins")
+        made = []
+
+        def add(users):
+            if len(users) + count > MAX_ACCOUNTS:
+                raise ValueError("limit reached (%d logins) - delete some first" % MAX_ACCOUNTS)
+            taken = {u["user"] for u in ssh_users()}
+            for _ in range(count):
+                for _try in range(20):
+                    name = secrets.choice("abcdefghjkmnpqrstuvwxyz") + "".join(
+                        secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(7))
+                    if name not in users and name not in taken and name not in RESERVED and not self._system_has(name):
+                        break
+                else:
+                    raise RuntimeError("could not find a free username")
+                pw = "".join(secrets.choice(PW_ALPHABET) for _ in range(12))
+                users[name] = {"pw": pw, "salt": secrets.token_hex(6), "ts": int(time.time()), "id": str(uuid.uuid4())}
+                made.append(name)
+        doc = self.mutate(add)
+        self.apply(doc["users"])
+        return [{"user": n, "password": doc["users"][n]["pw"], "uuid": doc["users"][n]["id"]} for n in made if n in doc["users"]]
+
+    def delete(self, name):
+        if not USER_RE.match(name or ""):
+            raise ValueError("not a panel-made login")
+        found = []
+
+        def rm(users):
+            if name not in users:
+                return False
+            del users[name]
+            found.append(name)
+        doc = self.mutate(rm)
+        if not found:
+            raise ValueError("no such login")
+        self.apply(doc["users"])
+
+    def listing(self):
+        with self.lock:
+            try:
+                doc = self._norm(self._read()[0])
+                self.err = ""
+            except Exception as e:
+                self.err = explain_gcs_error(e)
+                doc = {"users": self.users}
+        users = [{"user": n, "password": e["pw"], "uuid": e["id"], "ts": e["ts"]} for n, e in sorted(doc["users"].items(), key=lambda kv: kv[1]["ts"])]
+        if ENGINE == "ovpn":
+            note = "These logins unlock the OpenVPN profile download at /cert."
+        elif self._xray_present():
+            note = "One login = one UUID (VLESS / VMess) + one password (Trojan / Shadowsocks / SSH). " \
+                   "Creating or deleting one reloads Xray for ~2 seconds" + (
+                       "; every server in the project picks it up within seconds." if self.mode == "gcs" else ".")
+        elif self.mode == "gcs":
+            note = "Shared by every server in this project; a new login can take a few seconds to reach all instances."
+        else:
+            note = "Stored on this instance only (no storage bucket) - keep max-instances at 1 for these to be reliable."
+        return {"enabled": self.enabled, "mode": self.mode, "users": users, "max": MAX_ACCOUNTS, "note": note,
+                "error": self.err or self.sys_err}
+
+    # ---- apply to this machine
+    def _system_has(self, name):
+        if not self.system:
+            return False
+        import pwd
+        try:
+            pwd.getpwnam(name)
+            return True
+        except KeyError:
+            return False
+
+    def _managed(self):
+        try:
+            with open(self.managed_file, "r", encoding="utf-8") as fh:
+                return set(json.load(fh))
+        except Exception:
+            return set()
+
+    @staticmethod
+    def _shadow_hash(name):
+        try:
+            with open("/etc/shadow", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    f = line.split(":")
+                    if f and f[0] == name and len(f) > 1:
+                        return f[1]
+        except OSError:
+            pass
+        return None
+
+    def _xray_present(self):
+        return ENGINE in XRAY_ENGINES and os.path.exists(self.xray_config)
+
+    def apply_xray(self, users, restart=True):
+        """Add the panel-made logins to every Xray inbound's client list (deploy-time clients are left alone)
+        and reload Xray when - and only when - that changes the file. Returns True if the config changed."""
+        with open(self.xray_config, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        for ib in cfg.get("inbounds", []):
+            proto = ib.get("protocol")
+            if proto not in ("vless", "vmess", "trojan", "shadowsocks"):
+                continue
+            st = ib.setdefault("settings", {})
+            keep = [c for c in (st.get("clients") or []) if not str(c.get("email", "")).endswith(XRAY_TAG)]
+            method = next((c.get("method") for c in keep if c.get("method")), "aes-256-gcm")
+            for n, e in users.items():
+                tag = n + XRAY_TAG
+                if proto == "vless":
+                    keep.append({"id": e["id"], "email": tag})
+                elif proto == "vmess":
+                    keep.append({"id": e["id"], "alterId": 0, "email": tag})
+                elif proto == "trojan":
+                    keep.append({"password": e["pw"], "email": tag})
+                else:
+                    keep.append({"password": e["pw"], "method": method, "email": tag})
+            st["clients"] = keep
+        new = json.dumps(cfg, indent=2)
+        try:
+            with open(self.xray_config, "r", encoding="utf-8") as fh:
+                if json.loads(fh.read()) == cfg:
+                    return False
+        except (OSError, ValueError):
+            pass
+        write_private(self.xray_config, new, mode=0o644)
+        if restart:
+            self.restart_xray()
+        return True
+
+    def restart_xray(self):
+        """Stop Xray; the container's entrypoint loop starts it again within a couple of seconds with the new file."""
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as fh:
+                    argv = fh.read().split(b"\0")
+                if len(argv) > 2 and os.path.basename(argv[0].decode()) == "xray" and argv[1] == b"run":
+                    os.kill(int(pid), signal.SIGTERM)
+            except (OSError, ValueError):
+                continue
+
+    def apply(self, users, restart=True):
+        """Make this machine match `users`: dynamic-users file for /cert, Unix accounts for SSH, clients for Xray."""
+        crypt = _crypt()
+        hashes = {n: crypt(e["pw"].encode(), "$6$" + e["salt"]) for n, e in users.items()}
+        write_private(self.dyn_file, json.dumps(hashes))
+        self.users = users
+        err = []
+        if self._xray_present():
+            try:
+                self.apply_xray(users, restart)
+            except Exception as e:
+                err.append("xray: %s" % e)
+        if self.system:
+            try:
+                self.apply_ssh(hashes)
+            except subprocess.CalledProcessError as e:
+                err.append("%s: %s" % (e.cmd[0], (e.stderr or b"").decode("utf-8", "replace").strip()[:160]))
+            except Exception as e:
+                err.append(str(e))
+        self.sys_err = "; ".join(err)
+
+    def apply_ssh(self, hashes):
+        if os.geteuid() != 0 or not shutil.which("useradd"):
+            raise RuntimeError("the panel is not root here or useradd is missing - SSH logins cannot be created on this instance")
+        managed = self._managed()
+        shell = "/bin/false" if self.dropbear else "/usr/sbin/nologin"
+        group = ["-g", TUNNEL_GROUP] if (not self.dropbear and self._group_exists(TUNNEL_GROUP)) else ["-N"]
+        problems = []
+        for n, h in hashes.items():
+            if self._system_has(n):
+                if n not in managed:
+                    problems.append("%s already exists as a system user" % n)
+                    continue
+                if self._shadow_hash(n) != h:
+                    self._run(["usermod", "-p", h, n], check=True, capture_output=True, timeout=10)
+            else:
+                self._run(["useradd", "-M"] + group + ["-s", shell, "-d", "/nonexistent", "-p", h, n],
+                          check=True, capture_output=True, timeout=10)
+            managed.add(n)
+        for n in sorted(managed - set(hashes)):
+            if self._system_has(n):
+                self._run(["userdel", n], capture_output=True, timeout=10)
+            managed.discard(n)
+        write_private(self.managed_file, json.dumps(sorted(managed)))
+        if problems:
+            raise RuntimeError("; ".join(problems))
+
+    @staticmethod
+    def _group_exists(name):
+        import grp
+        try:
+            grp.getgrnam(name)
+            return True
+        except KeyError:
+            return False
+
+    def sync(self, restart=True):
+        """Pull the shared list and apply it (every few seconds). Never raises."""
+        try:
+            with self.lock:
+                doc = self._norm(self._read()[0])
+            self.apply(doc["users"], restart)
+            self.err = ""
+        except Exception as e:
+            self.err = explain_gcs_error(e)
+        self.synced = time.time()
+
+
+def write_private(path, text, mode=0o600):
+    tmp = "%s.%d.%s.tmp" % (path, os.getpid(), secrets.token_hex(3))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+ACCOUNTS = Accounts(STORE)
 
 
 def make_session():
@@ -1318,6 +1683,8 @@ class Handler(BaseHTTPRequestHandler):
         return (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
 
     def _authed(self):
+        if OPEN:
+            return True
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
             if k == "sp_s":
@@ -1406,6 +1773,8 @@ class Handler(BaseHTTPRequestHandler):
             STORE.pulse(vid, ip, bool(body.get("nv")), geo)
             return self._json(200, self._public(authed))
         if r == "/api/login":
+            if OPEN:
+                return self._json(200, {"ok": True, "open": True})
             now = time.time()
             recent = [t for t in _fails if now - t < 60]
             if len(recent) >= 40 or not allow(("login", ip), 6, 60):
@@ -1444,6 +1813,21 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json(500, {"ok": False, "error": explain_gcs_error(e)})
             return self._json(200, dict(REGISTRY.listing(), ok=True))
+        if r in ("/api/accounts/create", "/api/accounts/delete"):
+            if not self._authed():
+                return self._json(401, {"ok": False, "error": "locked"})
+            if not allow(("acct", ip), 12, 60):
+                return self._json(429, {"ok": False, "error": "slow down"})
+            try:
+                if r.endswith("create"):
+                    made = ACCOUNTS.create(max(1, min(int(body.get("count", 1) or 1), 5)))
+                    return self._json(200, dict(ACCOUNTS.listing(), ok=True, created=made))
+                ACCOUNTS.delete(str(body.get("user", "")))
+                return self._json(200, dict(ACCOUNTS.listing(), ok=True))
+            except (ValueError, TypeError) as e:
+                return self._json(400, {"ok": False, "error": str(e)})
+            except Exception as e:
+                return self._json(500, {"ok": False, "error": explain_gcs_error(e)})
         if r == "/api/logout":
             return self._json(200, {"ok": True}, {
                 "Set-Cookie": "sp_s=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
@@ -1470,7 +1854,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _public(self, authed=None):
         authed = self._authed() if authed is None else authed
-        d = {"ok": True, "authed": authed, "now": int(time.time() * 1000),
+        d = {"ok": True, "authed": authed, "open": OPEN, "now": int(time.time() * 1000),
              "server": self._server_block(False), "stats": STORE.snapshot(with_people=authed)}
         return d
 
@@ -1485,6 +1869,7 @@ class Handler(BaseHTTPRequestHandler):
         d["server"] = self._server_block(True)
         d["endpoints"] = eps
         d["ssh_users"] = ssh_users()
+        d["accounts"] = ACCOUNTS.listing()
         d["config"] = {"path": XRAY_CONFIG, "mtime": mtime, "error": err, "count": len(eps),
                        "standalone": mtime is None and bool(eps),
                        "up": sum(1 for e in eps if e.get("up")),
@@ -1543,6 +1928,13 @@ def auto_discover():
         time.sleep(BEACON_EVERY)
 
 
+def accounts_loop():
+    while True:
+        if ACCOUNTS.enabled:
+            ACCOUNTS.sync()
+        time.sleep(4 if ACCOUNTS.enabled else 3600)
+
+
 def beat(first=False):
     """Register this service in the shared registry (creates it if nobody has yet)."""
     try:
@@ -1561,7 +1953,17 @@ def registry_loop():
         beat()
 
 
+def apply_once():
+    """Entrypoint hook (before Xray / the SSH gateway start): bring this instance's logins up to date, then exit."""
+    if ACCOUNTS.enabled:
+        ACCOUNTS.sync(restart=False)
+        log("logins applied%s" % (" (%s)" % ACCOUNTS.sys_err if ACCOUNTS.sys_err else ""))
+    return 0
+
+
 def main():
+    if "--apply-once" in sys.argv:
+        sys.exit(apply_once())
     srv = Server((BIND, PORT), Handler)
 
     def stop(*_):
@@ -1577,6 +1979,7 @@ def main():
     threading.Thread(target=warmup, daemon=True).start()
     threading.Thread(target=registry_loop, daemon=True).start()
     threading.Thread(target=auto_discover, daemon=True).start()
+    threading.Thread(target=accounts_loop, daemon=True).start()
     log("listening on %s:%d  engine=%s  store=%s  index=%d bytes" % (
         BIND, PORT, ENGINE, STORE.mode, len(INDEX_RAW)))
     srv.serve_forever(poll_interval=0.5)

@@ -121,6 +121,24 @@ class AuthAndHandler(unittest.TestCase):
         self.assertEqual(body.decode(), PROFILE.strip() + "\n")
         self.assertIn("attachment", resp.getheader("Content-Disposition"))
 
+    def test_panel_made_logins_are_accepted_and_deploy_users_win(self):
+        import json, tempfile
+        f = os.path.join(tempfile.mkdtemp(), "u.json")
+        old, cert_server.DYN_FILE = cert_server.DYN_FILE, f
+        try:
+            json.dump({"made1": cert_server.sha512_crypt(b"pw-one", "$6$aa"), "bad": "plain", "saeka": cert_server.sha512_crypt(b"hijack", "$6$aa")}, open(f, "w"))
+            os.environ["SSH_USERS"] = "saeka:real"
+            users = cert_server.load_users()
+            self.assertTrue(cert_server.check_auth(basic("made1", "pw-one"), users))
+            self.assertFalse(cert_server.check_auth(basic("made1", "x"), users))
+            self.assertNotIn("bad", users)
+            self.assertTrue(cert_server.check_auth(basic("saeka", "real"), users))      # deploy-time entry wins a name clash
+            self.assertFalse(cert_server.check_auth(basic("saeka", "hijack"), users))
+            open(f, "w").write("{not json")                                              # unreadable file: ignored, never a crash
+            self.assertEqual(cert_server.load_users(), {"saeka": "real"})
+        finally:
+            cert_server.DYN_FILE = old
+
     def test_incomplete_profile_stays_disabled(self):
         port = self.serve()
         os.environ["OVPN_PROFILE_B64"] = base64.b64encode(b"just text").decode()

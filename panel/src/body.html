@@ -50,6 +50,7 @@
         <div class="hud bl" id="hudC">&nbsp;</div>
         <div class="globe-actions">
           <button class="btn" id="recenter" type="button" aria-label="Recenter globe on the server"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>Recenter</button>
+          <button class="btn" id="srvAll" type="button" aria-label="Show every server">Servers</button>
           <button class="btn pri" id="findServer" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>Find server<em id="srvCount" hidden></em></button>
         </div>
       </div>
@@ -66,6 +67,13 @@
     <div id="accessBody" class="lock">
       <div id="unlocked" hidden>
         <div class="creds" id="creds"></div>
+        <div class="acct" id="acct" hidden>
+          <div class="acct-h">
+            <div><h3>Your logins</h3><p id="acctNote"></p></div>
+            <button class="btn pri" id="acctNew" type="button">Create random login</button>
+          </div>
+          <div class="acct-list" id="acctList"></div>
+        </div>
         <div class="live" id="liveLine"></div>
         <div class="bar">
           <label class="fld w2"><span>Server (Host header)</span>

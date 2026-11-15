@@ -12,6 +12,7 @@ else
     echo "[+] Relaying Upgrade requests -> ${OVPN_UPSTREAM_HOST}:${OVPN_UPSTREAM_PORT}"
 fi
 
+timeout 15 python3 /opt/panel/server.py --apply-once || true          # logins created in the web panel (for /cert)
 start_cert()  { python3 -u /opt/cert_server.py & CERT_PID=$!; }
 start_panel() { python3 -u /opt/panel/server.py & PANEL_PID=$!; }
 start_cert
