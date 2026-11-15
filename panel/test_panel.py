@@ -71,6 +71,81 @@ def peer_server(healthy=True):
     return srv
 
 
+
+class FakeBeaconGCS(BaseHTTPRequestHandler):
+    """Just enough of Cloud Storage for the broadcast bucket: create, IAM, list (paged), get, create-only upload."""
+    buckets = {}        # name -> {"objs": {name: bytes}, "public": bool, "owner": project}
+    block_public = False
+    lock = threading.Lock()
+
+    def log_message(self, *a): pass
+
+    def _send(self, code, obj=b"{}"):
+        b = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def _allowed(self, write=False):
+        return True
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path); q = urllib.parse.parse_qs(u.query)
+        parts = [urllib.parse.unquote(x) for x in u.path.split("/")]       # ['', 'storage','v1','b',B,'o',NAME]
+        with FakeBeaconGCS.lock:
+            b = FakeBeaconGCS.buckets.get(parts[4])
+            if b is None:
+                return self._send(404)
+            if not b["public"] and self.headers.get("Authorization") != "Bearer " + b["owner"]:
+                return self._send(403)
+            if len(parts) == 6 and parts[5] == "iam":
+                return self._send(200, {"bindings": [], "etag": "x"})
+            if len(parts) == 6 and parts[5] == "o":
+                names = sorted(n for n in b["objs"] if n.startswith(q.get("prefix", [""])[0]))
+                start = int(q.get("pageToken", ["0"])[0])
+                page = names[start:start + 2]                              # tiny pages: the client must follow them
+                d = {"items": [{"name": n} for n in page]}
+                if start + 2 < len(names):
+                    d["nextPageToken"] = str(start + 2)
+                return self._send(200, d)
+            name = "/".join(parts[6:])
+            if name in b["objs"]:
+                return self._send(200, b["objs"][name])
+            return self._send(404)
+
+    def do_PUT(self):
+        parts = [urllib.parse.unquote(x) for x in urllib.parse.urlsplit(self.path).path.split("/")]
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        with FakeBeaconGCS.lock:
+            b = FakeBeaconGCS.buckets.get(parts[4])
+            if b is None:
+                return self._send(404)
+            if FakeBeaconGCS.block_public:
+                return self._send(412, {"error": "organization policy"})
+            b["public"] = any("allUsers" in x["members"] for x in body.get("bindings", []))
+            return self._send(200, body)
+
+    def do_POST(self):
+        u = urllib.parse.urlsplit(self.path); q = urllib.parse.parse_qs(u.query)
+        parts = [urllib.parse.unquote(x) for x in u.path.split("/")]
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        with FakeBeaconGCS.lock:
+            if parts[1] == "storage" and len(parts) == 4:                  # create bucket
+                name = json.loads(body)["name"]
+                if name in FakeBeaconGCS.buckets:
+                    return self._send(409)
+                FakeBeaconGCS.buckets[name] = {"objs": {}, "public": False,
+                                               "owner": (self.headers.get("Authorization") or "").replace("Bearer ", "")}
+                return self._send(200, {"name": name})
+            b = FakeBeaconGCS.buckets.get(parts[5])                         # upload
+            if b is None:
+                return self._send(404)
+            if not b["public"] and self.headers.get("Authorization") != "Bearer " + b["owner"]:
+                return self._send(403)
+            name = q["name"][0]
+            if q.get("ifGenerationMatch") == ["0"] and name in b["objs"]:
+                return self._send(412)
+            b["objs"][name] = body
+            return self._send(200, {"name": name})
+
 class T(unittest.TestCase):
     def test_flag(self):
         self.assertEqual(server.flag("us"), "\U0001F1FA\U0001F1F8")
@@ -262,7 +337,7 @@ class T(unittest.TestCase):
                           PANEL_REGISTRY_FILE=os.path.join(tempfile.mkdtemp(), "r.json"))
         os.environ.pop("PANEL_BUCKET", None); os.environ.pop("PANEL_REGISTRY_BUCKET", None)
         try:
-            r = server.Registry(server.Store())
+            r = server.Registry(server.Store()); r.beacon.code = ""        # project discovery only
             rep = r.discover()
             self.assertEqual(rep["error"], "")
             self.assertEqual(r.self_host, me_h)                       # own URL learned from the API, no Host header needed
@@ -275,17 +350,86 @@ class T(unittest.TestCase):
             self.assertEqual(hosts, {me_h, ok_h})
             # a refused API call is explained, not swallowed
             os.environ["PANEL_GCS_TOKEN"] = "wrong"
-            r2 = server.Registry(server.Store())
+            r2 = server.Registry(server.Store()); r2.beacon.code = ""
             self.assertIn("roles/run.viewer", r2.discover()["error"])
             # not on Cloud Run / no project: clean error
             os.environ.pop("PANEL_PROJECT_ID")
             server.metadata = lambda *a, **k: (_ for _ in ()).throw(OSError("no metadata"))
-            self.assertIn("not running on Google Cloud", server.Registry(server.Store()).discover()["error"])
+            r3 = server.Registry(server.Store()); r3.beacon.code = ""
+            self.assertIn("not running on Google Cloud", r3.discover()["error"])
         finally:
             server.HOST_RE, server.PEER_URL, server.RUN_API = saved[:3]
             os.environ.clear(); os.environ.update(saved[3])
             server.metadata = saved[4]
             for x in (run, peer_ok, peer_other): x.shutdown()
+
+    def test_broadcast_finds_panels_in_other_projects_and_accounts(self):
+        """Project A deploys and broadcasts; later a NEW project/account B (same code) finds A's URL - and vice versa."""
+        import re
+        gcs = ThreadingHTTPServer(("127.0.0.1", 0), FakeBeaconGCS)
+        FakeBeaconGCS.buckets = {}; FakeBeaconGCS.block_public = False
+        threading.Thread(target=gcs.serve_forever, daemon=True).start()
+        peer_a, peer_b, peer_dead = peer_server(), peer_server(), peer_server(healthy=False)
+        ha, hb, hd = ("127.0.0.1:%d" % x.server_port for x in (peer_a, peer_b, peer_dead))
+        saved = (server.HOST_RE, server.PEER_URL, server.BEACON_API, dict(os.environ))
+        server.HOST_RE = re.compile(r"^[0-9.]+:[0-9]+$"); server.PEER_URL = "http://{host}{base}"
+        server.BEACON_API = "http://127.0.0.1:%d" % gcs.server_port
+        os.environ.update(PANEL_BROADCAST_CODE="my-secret-code", PANEL_PROJECT_ID="projA")
+        os.environ.pop("PANEL_BUCKET", None); os.environ.pop("PANEL_REGISTRY_BUCKET", None)
+
+        def node(token, host, project):
+            os.environ["PANEL_GCS_TOKEN"] = token; os.environ["PANEL_PROJECT_ID"] = project
+            os.environ["PANEL_REGISTRY_FILE"] = os.path.join(tempfile.mkdtemp(), "r.json")
+            r = server.Registry(server.Store()); r.self_host = host
+            return r
+        try:
+            A = node("tokA", ha, "projA")
+            rep = A.beacon.run()
+            self.assertEqual(rep["error"], ""); self.assertEqual(rep["published"], ha)
+            self.assertEqual(rep["seen"], [])                                    # first one on the network
+            bucket = server.beacon_bucket("my-secret-code")
+            self.assertTrue(FakeBeaconGCS.buckets[bucket]["public"])             # created shared, with create-only+read
+            # a brand-new deployment in another account, deployed LATER, finds A on its own
+            B = node("tokB", hb, "projB")
+            rep = B.beacon.run()
+            self.assertEqual(rep["error"], ""); self.assertEqual(rep["seen"], [ha]); self.assertEqual(rep["added"], [ha])
+            self.assertIn(ha, {x["host"] for x in B.listing()["servers"]})
+            self.assertEqual(next(x for x in B.listing()["servers"] if x["host"] == ha)["via"], "broadcast")
+            # ...and A learns about B on its next scheduled round (no redeploy of A needed)
+            self.assertEqual(A.beacon.run()["added"], [hb])
+            self.assertEqual({x["host"] for x in A.listing()["servers"]}, {ha, hb})
+            self.assertEqual(A.beacon.run()["added"], [])                        # idempotent, no duplicates
+            B.beacon.run(); self.assertEqual(len(FakeBeaconGCS.buckets[bucket]["objs"]), 2)   # one entry per host per day
+            # forged entries (right shape, wrong code) and non-panels are ignored
+            evil = {"host": hd, "ts": int(time.time()), "sig": server.beacon_sig("another-code", hd, int(time.time()))}
+            FakeBeaconGCS.buckets[bucket]["objs"]["h/%s/20990101" % hd] = json.dumps(evil).encode()
+            FakeBeaconGCS.buckets[bucket]["objs"]["h/evil.example.com/20990101"] = b"{}"
+            self.assertEqual(A.beacon.run()["seen"], [hb])
+            good = {"host": hd, "ts": int(time.time())}; good["sig"] = server.beacon_sig("my-secret-code", hd, good["ts"])
+            FakeBeaconGCS.buckets[bucket]["objs"]["h/%s/20990102" % hd] = json.dumps(good).encode()
+            rep = A.beacon.run()                                                 # signed but not answering as a panel
+            self.assertIn(hd, rep["seen"]); self.assertNotIn(hd, rep["added"])
+            # a different code never sees this network
+            os.environ["PANEL_BROADCAST_CODE"] = "other"
+            C = node("tokC", hb, "projC"); self.assertEqual(C.beacon.run()["seen"], [])
+            os.environ["PANEL_BROADCAST_CODE"] = "my-secret-code"
+            # no code -> disabled with a clear reason; org policy blocking public sharing -> explained
+            os.environ.pop("PANEL_BROADCAST_CODE"); os.environ.pop("PANEL_KEY", None)
+            self.assertIn("no broadcast code", node("t", ha, "p").beacon.run()["error"])
+            os.environ["PANEL_BROADCAST_CODE"] = "fresh-code"; FakeBeaconGCS.block_public = True
+            self.assertIn("organisation policy", node("tokD", ha, "projD").beacon.run()["error"])
+        finally:
+            server.HOST_RE, server.PEER_URL, server.BEACON_API = saved[:3]
+            os.environ.clear(); os.environ.update(saved[3])
+            for x in (gcs, peer_a, peer_b, peer_dead): x.shutdown()
+
+    def test_beacon_bucket_name_matches_deploy_sh(self):
+        import subprocess, re
+        name = server.beacon_bucket("abc-123_X")
+        self.assertRegex(name, r"^[a-z0-9][a-z0-9-]{2,62}$")
+        out = subprocess.run(["bash", "-c", 'printf %s "saeka-beacon/v1:abc-123_X" | sha256sum | cut -c1-24'],
+                             capture_output=True, text=True).stdout.strip()
+        self.assertEqual(name, "saeka-bc-" + out)
 
     def test_standalone_engines_describe_their_tunnels(self):
         saved = (server.XRAY_CONFIG, server.ENGINE, dict(os.environ))

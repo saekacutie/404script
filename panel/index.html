@@ -393,6 +393,7 @@ dialog.wide{width:min(720px,94vw)}
         <div class="hud bl" id="hudC">&nbsp;</div>
         <div class="globe-actions">
           <button class="btn" id="recenter" type="button" aria-label="Recenter globe on the server"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>Recenter</button>
+          <button class="btn" id="srvAll" type="button" aria-label="Show every server">Servers</button>
           <button class="btn pri" id="findServer" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>Find server<em id="srvCount" hidden></em></button>
         </div>
       </div>
@@ -503,7 +504,7 @@ dialog.wide{width:min(720px,94vw)}
       <button class="btn" type="submit">Add</button>
     </form>
     <div class="err" id="srvErr" role="alert"></div>
-    <div class="dl-a"><button class="btn" id="srvDisc" type="button" title="Ask Google Cloud which Cloud Run services in this project are Saeka panels">Discover deployed URLs</button><button class="btn pri" id="srvScan" type="button">Scan again</button></div>
+    <div class="dl-a"><button class="btn pri" id="srvScan" type="button">Scan again</button></div>
   </div>
 </dialog>
 
@@ -1138,7 +1139,7 @@ $('#copyAll').addEventListener('click', ev => {
 /* ------------------------------------------------------------------ find server */
 const dlgSrv = $('#dlgSrv');
 S.srv = { list: [], busy: false };
-function setSrvCount(n) { const em = $('#srvCount'); em.hidden = !n; em.textContent = n || ''; }
+function setSrvCount(n) { const em = $('#srvCount'); if (!em) return; em.hidden = !n; em.textContent = n || ''; }
 function renderServers(d, err) {
   const ul = $('#srvList');
   if (d) { S.srv.list = d.servers || []; S.srv.store = d.store; S.srv.reg = d.error; }
@@ -1185,28 +1186,38 @@ async function srvCall(path, body, btn) {
   } catch (e) { $('#srvErr').textContent = 'Could not reach the panel.'; }
   if (btn) btn.disabled = false; return false;
 }
-function openFind() {
+function openList() {                                     /* the full server list (manage / remove / add by hand) */
   if (!S.authed) { toast('Unlock the panel first'); openLogin(); return; }
   dlgSrv.showModal(); renderServers(); scanServers();
 }
-$('#findServer').addEventListener('click', openFind);
-$('#fFind').addEventListener('click', openFind);
-$('#srvScan').addEventListener('click', () => scanServers());
-$('#srvDisc').addEventListener('click', async () => {
-  const b = $('#srvDisc'); b.disabled = true; b.innerHTML = SPIN + ' Discovering';
-  $('#srvErr').textContent = '';
+/* Find server: no dialog. Discovers every deployment (same project + broadcast from other projects/accounts),
+   health-checks them, and points the links at the newest one that answers. */
+async function findServers(btn) {
+  if (!S.authed) { toast('Unlock the panel first'); openLogin(); return; }
+  if (S.srv.busy) return; S.srv.busy = true;
+  const html = btn.innerHTML; btn.disabled = true; btn.innerHTML = SPIN + (btn.classList.contains('ico') ? '' : ' Finding');
   try {
-    const r = await api('/api/servers/discover', {}, 30000);
-    if (r.status === 401) { S.authed = false; setLocked(true); dlgSrv.close(); toast('Session ended - unlock again', true); }
+    const r = await api('/api/servers/discover', {}, 45000);
+    btn.innerHTML = html;
+    if (r.status === 401) { S.authed = false; setLocked(true); toast('Session ended - unlock again', true); }
     else if (r.ok && r.data) {
       renderServers(r.data);
-      const d = r.data.discover || {};
-      if (d.error) $('#srvErr').textContent = 'Discovery: ' + d.error;
-      else toast(d.added && d.added.length ? 'Found ' + d.added.length + ' new server' + (d.added.length === 1 ? '' : 's') : 'No new servers (' + (d.scanned || 0) + ' Cloud Run services checked)');
-    } else $('#srvErr').textContent = (r.data && r.data.error) || 'Discovery failed (HTTP ' + r.status + ')';
-  } catch (e) { $('#srvErr').textContent = 'Could not reach the panel.'; }
-  b.disabled = false; b.textContent = 'Discover deployed URLs';
-});
+      const d = r.data.discover || {}, up = (r.data.servers || []).filter(x => x.up);
+      const best = up.slice().sort((a, b) => (b.since || 0) - (a.since || 0) || (b.self ? 1 : 0) - (a.self ? 1 : 0))[0];
+      const cur = S.opts ? eff(S.opts).host : location.hostname, n = d.added ? d.added.length : 0;
+      if (best && S.opts && best.host !== cur) {
+        S.opts.host = best.host; $('#fHost').value = best.host; $('#fHost').style.borderColor = ''; optsChanged(); renderServers();
+        toast('Found ' + up.length + ' server' + (up.length === 1 ? '' : 's') + (n ? ' (' + n + ' new)' : '') + ' - links now point at ' + best.host);
+      } else if (up.length > 1) toast(up.length + ' servers answering' + (n ? ' (' + n + ' new)' : '') + ' - links already use ' + (best ? best.host : cur));
+      else toast(d.error ? 'No other servers found: ' + d.error : 'Only this server found so far', !!d.error);
+    } else toast((r.data && r.data.error) || 'Search failed (HTTP ' + r.status + ')', true);
+  } catch (e) { console.error('find server:', e); toast('Could not reach the panel. Check your connection.', true); }
+  btn.innerHTML = html; btn.disabled = false; S.srv.busy = false; setSrvCount((S.srv.list || []).filter(x => x.up).length);
+}
+$('#findServer').addEventListener('click', ev => findServers(ev.currentTarget));
+$('#fFind').addEventListener('click', ev => findServers(ev.currentTarget));
+$('#srvAll').addEventListener('click', openList);
+$('#srvScan').addEventListener('click', () => scanServers());
 $('#srvAdd').addEventListener('submit', async ev => {
   ev.preventDefault();
   const el = $('#srvHost'), v = el.value.trim(); if (!v) return;

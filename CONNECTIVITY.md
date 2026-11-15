@@ -31,3 +31,13 @@ bridge hop). Any request with `Upgrade:` gets the upstream connected **first**, 
 `/health` -> 200, `/healthz` -> JSON self-report, `/cert` -> .ovpn download, everything else -> panel.
 Tests: `python3 proxies/test_gateway.py`, `python3 proxies/test_cert_server.py`.
 Not verified on real Cloud Run (no Docker/GCP in the build sandbox). The generated `.ovpn` `remote` is the VM IP.
+
+## Finding servers across projects and accounts (broadcast code)
+
+Every deploy takes a **broadcast code** (same code on every deploy; blank = the access key). Panels sharing a code
+publish their URL, HMAC-signed with a key derived from the code, into the bucket `saeka-bc-<hash(code)>` (public
+read + create-only, 30-day lifecycle). A later deploy in a new project or account derives the same bucket, reads the
+signed entries, health-checks each as a Saeka panel and lists it; older panels pick the new one up on their next
+10-minute round. "Find server" runs this (plus a same-project Cloud Run API scan) with no dialog and points the
+links at the newest answering server; the "Servers" button still opens the full list.
+Needs: `allUsers` sharing allowed on the bucket (an org policy may block it) and `roles/run.viewer` for the same-project scan.

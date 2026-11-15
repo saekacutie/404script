@@ -781,6 +781,40 @@ setup_panel() {
     if [ -z "$PANEL_KEY" ]; then
         PANEL_KEY=$( (openssl rand -hex 8 2>/dev/null || date +%s%N | sha256sum) | tr -dc 'a-f0-9' | cut -c1-16 || true)
     fi
+    # ---- Broadcast code: lets panels in DIFFERENT projects / accounts find each other.
+    # Every deploy that uses the same code publishes its URL into one shared bucket whose name is
+    # derived from the code; a later deploy (new account, new project) reads it and learns the URLs.
+    BROADCAST_CODE=$(printf '%s' "${BROADCAST_CODE:-}" | tr -dc 'A-Za-z0-9_-')
+    if [ -z "$BROADCAST_CODE" ]; then
+        read -r -p "$(echo -e "  ${CYAN}Broadcast code - use the SAME on every deploy, any project (blank = same as access key): ${RESET}")" BC_IN
+        BROADCAST_CODE=$(printf '%s' "$BC_IN" | tr -dc 'A-Za-z0-9_-')
+    fi
+    [ -n "$BROADCAST_CODE" ] || BROADCAST_CODE="$PANEL_KEY"
+    BEACON_BUCKET="saeka-bc-$(printf '%s' "saeka-beacon/v1:${BROADCAST_CODE}" | sha256sum | cut -c1-24)"
+    beacon_http() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://storage.googleapis.com/storage/v1/b/${BEACON_BUCKET}/o?maxResults=1" 2>/dev/null || true; }
+    BEACON_STATE=$(beacon_http)
+    if [ "$BEACON_STATE" = "404" ]; then
+        if gcloud storage buckets create "gs://${BEACON_BUCKET}" --project="$PROJECT_ID" --location=us \
+                --uniform-bucket-level-access --quiet >/dev/null 2>&1; then
+            printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > beacon-lifecycle.json
+            gcloud storage buckets update "gs://${BEACON_BUCKET}" --lifecycle-file=beacon-lifecycle.json --quiet >/dev/null 2>&1 || true
+            rm -f beacon-lifecycle.json
+            for role in roles/storage.objectViewer roles/storage.objectCreator; do
+                gcloud storage buckets add-iam-policy-binding "gs://${BEACON_BUCKET}" --member=allUsers --role="$role" --quiet >/dev/null 2>&1 || BEACON_STATE="noshare"
+            done
+            [ "$BEACON_STATE" = "noshare" ] || BEACON_STATE=$(beacon_http)
+        else
+            BEACON_STATE="nocreate"
+        fi
+    fi
+    case "$BEACON_STATE" in
+        200) echo -e "  ${GREEN}Broadcast: this deploy will publish its URL (code: ${BROADCAST_CODE}).${RESET}";;
+        noshare) warn "Broadcast bucket gs://${BEACON_BUCKET} exists but could not be shared publicly (an organisation policy may block allUsers). Cross-project discovery will not work.";;
+        nocreate) warn "Could not create the broadcast bucket gs://${BEACON_BUCKET}. The panel will try to create it itself; if that fails, cross-project discovery is off.";;
+        *) warn "Broadcast bucket answered HTTP ${BEACON_STATE:-none}; the panel will keep retrying.";;
+    esac
+    echo ""
+
     # The service account the Cloud Run service actually runs as: whatever an
     # existing revision uses, else the project's default compute account.
     resolve_runtime_sa() {
@@ -948,12 +982,12 @@ elif [ "$PROXY_ENV" == "reality" ]; then
     fi
 else
     setup_panel
-    ENV_VARS="ADS_MODE=${ADS_MODE},PANEL_KEY=${PANEL_KEY},PANEL_BUCKET=${PANEL_BUCKET},PANEL_OBJECT=${PANEL_OBJECT}"
+    ENV_VARS="ADS_MODE=${ADS_MODE},PANEL_KEY=${PANEL_KEY},PANEL_BUCKET=${PANEL_BUCKET},PANEL_OBJECT=${PANEL_OBJECT},PANEL_BROADCAST_CODE=${BROADCAST_CODE}"
 fi
 if [ "$STANDALONE" -eq 1 ]; then
     # SSH / OVPN / REALITY engines carry the panel too (run.app opens it in a browser).
     setup_panel
-    ENV_VARS="${ENV_VARS}@PANEL_KEY=${PANEL_KEY}@PANEL_BUCKET=${PANEL_BUCKET}@PANEL_OBJECT=${PANEL_OBJECT}"
+    ENV_VARS="${ENV_VARS}@PANEL_KEY=${PANEL_KEY}@PANEL_BUCKET=${PANEL_BUCKET}@PANEL_OBJECT=${PANEL_OBJECT}@PANEL_BROADCAST_CODE=${BROADCAST_CODE}"
 fi
 
 # --allow-unauthenticated makes the service public by granting allUsers the
@@ -1150,6 +1184,7 @@ except Exception: pass' 2>/dev/null || true)
     if [ -n "$REGISTRY_COUNT" ]; then
         echo -e "  ${CYAN}SERVERS    ${GREEN}${REGISTRY_COUNT} panel server(s) registered in this project - use \"Find server\" in the panel${RESET}"
     fi
+    echo -e "  ${CYAN}BROADCAST  ${GREEN}${BROADCAST_CODE}${RESET}   ${YELLOW}(enter this same code when you deploy in another project/account)${RESET}"
     echo -e "  ${CYAN}ACCESS KEY ${GREEN}${PANEL_KEY}${RESET}   ${YELLOW}(save it - needed to unlock credentials)${RESET}"
     if [ "$PANEL_UP" = "yes" ]; then
         echo -e "  ${CYAN}STATUS     ${GREEN}panel is answering${RESET}"

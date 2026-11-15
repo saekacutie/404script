@@ -468,6 +468,8 @@ def explain_run_error(e):
         if e.code == 404:
             return "HTTP 404: the Cloud Run service or project was not found"
         return "HTTP %d from the Cloud Run API" % e.code
+    if isinstance(e, RuntimeError):
+        return str(e)
     return "%s: %s" % (type(e).__name__, e)
 
 
@@ -699,6 +701,9 @@ REG_STALE = 7 * 86400          # a server that has been down this long is droppe
 REG_BEAT = 300                 # own heartbeat interval
 RUN_API = os.environ.get("PANEL_RUN_API", "https://run.googleapis.com").rstrip("/")   # tests point this at 127.0.0.1
 DISCOVER_ON = os.environ.get("PANEL_DISCOVER", "1") != "0"
+BEACON_API = os.environ.get("PANEL_BEACON_API", "https://storage.googleapis.com").rstrip("/")   # tests point this at 127.0.0.1
+BEACON_EVERY = 600             # re-broadcast / re-listen interval
+BEACON_TTL = 14 * 86400        # a broadcast older than this is ignored
 
 
 def cred_fingerprint(eps):
@@ -720,6 +725,7 @@ class Registry:
         self.err = ""
         self.beat_at = 0.0
         self.checks = {}         # host -> (time, result)
+        self.beacon = Beacon(self)
 
     # ---- storage (GCS object with generation precondition, or a local file)
     def _read(self):
@@ -797,6 +803,10 @@ class Registry:
         region = os.environ.get("PANEL_REGION", "").strip().lower() or metadata("instance/region", timeout=2.0).rsplit("/", 1)[-1]
         return project, region
 
+    @staticmethod
+    def _project():
+        return os.environ.get("PANEL_PROJECT_ID", "").strip() or metadata("project/project-id", timeout=2.0)
+
     def _run_get(self, path):
         req = urllib.request.Request(RUN_API + path, headers={"Authorization": "Bearer " + self.store._token(),
                                                               "User-Agent": "saeka-panel/discover"})
@@ -848,40 +858,44 @@ class Registry:
         return self.self_host
 
     def discover(self):
-        """Find this service's URL and every other Cloud Run service in the project that is a Saeka panel.
-        Panels answer /api/health with panel=saeka; anything else is ignored. Returns a report dict."""
-        rep = {"own": "", "scanned": 0, "found": [], "added": [], "error": ""}
+        """Find this service's URL, every Saeka panel in the same project (Cloud Run Admin API) and every panel
+        broadcasting the same code in ANY project or account. Returns a report dict."""
+        rep = {"own": "", "scanned": 0, "found": [], "added": [], "error": "", "broadcast": None}
+        try:
+            self._discover_project(rep)
+        except Exception as e:
+            rep["error"] = explain_run_error(e)
+        if not rep["own"]:
+            rep["own"] = self.find_self()
+        rep["broadcast"] = self.beacon.run()
+        rep["own"] = rep["own"] or self.self_host
+        rep["added"] = rep["added"] + rep["broadcast"]["added"]
+        if rep["broadcast"]["error"] and not rep["error"] and not rep["broadcast"]["added"] and self.beacon.code:
+            rep["error"] = "broadcast: " + rep["broadcast"]["error"]
+        return rep
+
+    def _discover_project(self, rep):
         try:
             project, _region = self._ids()
         except Exception as e:
-            rep["error"] = "not running on Google Cloud (no project id): %s" % e
-            return rep
-        try:
-            if os.environ.get("K_SERVICE"):
-                try:
-                    own = self.own_url()
-                    if own:
-                        self.self_host = own
-                except urllib.error.HTTPError:
-                    raise
-                except Exception:
-                    pass
-            rep["own"] = self.find_self()
-            services, tok = [], ""
-            for _ in range(5):                                   # at most 5 pages of 100 services
-                q = "pageSize=100" + ("&pageToken=" + urllib.parse.quote(tok, safe="") if tok else "")
-                d = self._run_get("/v2/projects/%s/locations/-/services?%s" % (urllib.parse.quote(project, safe=""), q))
-                services += [x for x in d.get("services", []) if isinstance(x, dict)]
-                tok = d.get("nextPageToken") or ""
-                if not tok:
-                    break
-        except Exception as e:
-            rep["error"] = explain_run_error(e)
-            return rep
+            raise RuntimeError("not running on Google Cloud (no project id): %s" % e)
+        if os.environ.get("K_SERVICE"):
+            own = self.own_url()
+            if own:
+                self.self_host = own
+        rep["own"] = self.find_self()
+        services, tok = [], ""
+        for _ in range(5):                                   # at most 5 pages of 100 services
+            q = "pageSize=100" + ("&pageToken=" + urllib.parse.quote(tok, safe="") if tok else "")
+            d = self._run_get("/v2/projects/%s/locations/-/services?%s" % (urllib.parse.quote(project, safe=""), q))
+            services += [x for x in d.get("services", []) if isinstance(x, dict)]
+            tok = d.get("nextPageToken") or ""
+            if not tok:
+                break
         rep["scanned"] = len(services)
         cand = {}
         for sv in services:
-            name = str(sv.get("name", ""))                       # projects/P/locations/R/services/NAME
+            name = str(sv.get("name", ""))                   # projects/P/locations/R/services/NAME
             for h in self._hosts_of(sv)[:1]:
                 if h != self.self_host:
                     cand[h] = name.split("/")[-1]
@@ -895,15 +909,11 @@ class Registry:
                 if h not in sv:
                     info = Where._from_host(h) or {}
                     sv[h] = {"host": h, "region": info.get("region", ""), "service": cand[h], "engine": "", "cred": "",
-                             "ts": now, "first": now, "manual": False, "discovered": True}
+                             "ts": now, "first": now, "manual": False, "via": "project"}
                     rep["added"].append(h)
             if not rep["added"]:
                 return False
-        try:
-            self.mutate(put)
-        except Exception as e:
-            rep["error"] = explain_gcs_error(e)
-        return rep
+        self.mutate(put)
 
     def heartbeat(self, force=False):
         host = self.find_self()
@@ -999,7 +1009,7 @@ class Registry:
             out.append({"host": h, "self": h == me, "up": r["up"], "ms": r["ms"], "err": r["err"],
                         "region": info.get("region", ""), "city": info.get("city", ""), "country": info.get("country", ""),
                         "cc": info.get("cc", ""), "service": e.get("service", ""), "engine": e.get("engine", ""),
-                        "seen": int(e.get("ts") or e.get("seen") or 0), "manual": bool(e.get("manual")),
+                        "seen": int(e.get("ts") or e.get("seen") or 0), "manual": bool(e.get("manual")), "since": int(e.get("first") or e.get("ts") or 0), "via": e.get("via", ""),
                         "same_login": (not fp or not mine_fp or fp == mine_fp)})
         if dead:
             def drop(s):
@@ -1033,6 +1043,175 @@ def check_peer(host, timeout=4.0):
             last = {"up": False, "ms": None, "err": "no answer (%s)" % type(e).__name__}
             break                              # host unreachable: the second path would fail the same way
     return last
+
+
+
+# --------------------------------------------------------------------------
+# Broadcast beacon: finds panels in OTHER projects / accounts.
+#
+# Every deployment that shares the same broadcast code publishes its own URL into a
+# Cloud Storage bucket whose name is derived from that code (bucket names are global, so
+# any project can reach it).  A deployment made later - in a new project or a new
+# account - derives the same bucket, reads the entries and learns every URL.
+# Entries are HMAC-signed with a key derived from the code, so an outsider who merely
+# finds the bucket cannot plant URLs; every candidate is also health-checked as a panel.
+# --------------------------------------------------------------------------
+def beacon_bucket(code):
+    return "saeka-bc-" + hashlib.sha256(("saeka-beacon/v1:" + code).encode()).hexdigest()[:24]
+
+
+def beacon_sig(code, host, ts):
+    key = hashlib.sha256(("saeka-beacon-sign/v1:" + code).encode()).digest()
+    return hmac.new(key, ("%s|%d" % (host, ts)).encode(), hashlib.sha256).hexdigest()
+
+
+class Beacon:
+    def __init__(self, registry):
+        self.reg = registry
+        self.code = (os.environ.get("PANEL_BROADCAST_CODE") or os.environ.get("PANEL_KEY") or "").strip()
+        self.bucket = beacon_bucket(self.code) if self.code else ""
+        self.last = {}
+
+    def _req(self, method, path, body=None, ctype=None):
+        """-> (status, bytes). Sends this service's token when it has one; retries anonymously if the token is rejected."""
+        for use_token in (True, False):
+            h = {"User-Agent": "saeka-panel/beacon"}
+            if use_token:
+                try:
+                    h["Authorization"] = "Bearer " + self.reg.store._token()
+                except Exception:
+                    continue
+            if ctype:
+                h["Content-Type"] = ctype
+            req = urllib.request.Request(BEACON_API + path, data=body, headers=h, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and use_token:
+                    continue
+                return e.code, e.read()[:2000]
+        return 0, b""
+
+    def _b(self):
+        return urllib.parse.quote(self.bucket, safe="")
+
+    def ensure_bucket(self):
+        """Create the rendezvous bucket (public read + create-only for everyone) if nobody has yet."""
+        project = self.reg._project()
+        body = json.dumps({"name": self.bucket, "location": "US",
+                           "iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True}},
+                           "lifecycle": {"rule": [{"action": {"type": "Delete"}, "condition": {"age": 30}}]}}).encode()
+        st, raw = self._req("POST", "/storage/v1/b?project=" + urllib.parse.quote(project, safe=""), body, "application/json")
+        if st not in (200, 409):
+            raise RuntimeError("cannot create the rendezvous bucket (HTTP %d) - run deploy.sh once as an owner, or create "
+                               "gs://%s with allUsers objectViewer + objectCreator" % (st, self.bucket))
+        if st == 409:
+            return                                     # someone else already created it
+        st, raw = self._req("GET", "/storage/v1/b/%s/iam" % self._b())
+        pol = json.loads(raw.decode() or "{}") if st == 200 else {}
+        pol.setdefault("bindings", [])
+        for role in ("roles/storage.objectViewer", "roles/storage.objectCreator"):
+            pol["bindings"].append({"role": role, "members": ["allUsers"]})
+        st, raw = self._req("PUT", "/storage/v1/b/%s/iam" % self._b(), json.dumps(pol).encode(), "application/json")
+        if st != 200:
+            raise RuntimeError("created gs://%s but could not make it shared (HTTP %d, an organisation policy may block "
+                               "public access)" % (self.bucket, st))
+
+    def _list(self):
+        """-> (status, [object names])"""
+        names, tok = [], ""
+        for _ in range(10):
+            q = "/storage/v1/b/%s/o?prefix=h%%2F&maxResults=1000%s" % (self._b(), "&pageToken=" + urllib.parse.quote(tok, safe="") if tok else "")
+            st, raw = self._req("GET", q)
+            if st != 200:
+                return st, names
+            d = json.loads(raw.decode() or "{}")
+            names += [i.get("name", "") for i in d.get("items", []) if isinstance(i, dict)]
+            tok = d.get("nextPageToken") or ""
+            if not tok:
+                break
+        return 200, names
+
+    def publish(self, host):
+        day = time.strftime("%Y%m%d", time.gmtime())
+        name = "h/%s/%s" % (host, day)
+        ts = int(time.time())
+        body = json.dumps({"host": host, "ts": ts, "sig": beacon_sig(self.code, host, ts)}).encode()
+        st, raw = self._req("POST", "/upload/storage/v1/b/%s/o?uploadType=media&ifGenerationMatch=0&name=%s" % (
+            self._b(), urllib.parse.quote(name, safe="")), body, "application/json")
+        if st in (200, 412):                           # 412: today's entry already exists
+            return True
+        raise RuntimeError("cannot write to the rendezvous bucket (HTTP %d): it needs allUsers objectCreator" % st)
+
+    def read(self, names):
+        """Verified {host: ts} from the newest entry of every host."""
+        newest = {}
+        for n in names:
+            parts = n.split("/")
+            if len(parts) == 3 and parts[0] == "h" and HOST_RE.match(parts[1]):
+                if parts[1] not in newest or parts[2] > newest[parts[1]].split("/")[2]:
+                    newest[parts[1]] = n
+        out, now = {}, time.time()
+        for host, n in list(newest.items())[:60]:
+            st, raw = self._req("GET", "/storage/v1/b/%s/o/%s?alt=media" % (self._b(), urllib.parse.quote(n, safe="")))
+            if st != 200:
+                continue
+            try:
+                d = json.loads(raw.decode())
+                ts = int(d["ts"])
+                ok = (d.get("host") == host and isinstance(d.get("sig"), str) and
+                      hmac.compare_digest(d["sig"], beacon_sig(self.code, host, ts)))
+            except Exception:
+                continue
+            if ok and now - ts < BEACON_TTL and ts < now + 3600:
+                out[host] = ts
+        return out
+
+    def run(self):
+        rep = {"enabled": bool(self.code), "bucket": self.bucket, "published": "", "seen": [], "added": [], "error": ""}
+        if not self.code:
+            rep["error"] = "no broadcast code set (PANEL_BROADCAST_CODE)"
+            return self._done(rep)
+        try:
+            me = self.reg.find_self()
+            st, names = self._list()
+            if st == 404:
+                self.ensure_bucket()
+                st, names = self._list()
+            if st == 403:
+                raise RuntimeError("gs://%s exists but is not readable by this service (public access blocked, or the "
+                                   "name belongs to someone else)" % self.bucket)
+            if st != 200:
+                raise RuntimeError("rendezvous bucket answered HTTP %d" % st)
+            if me:
+                self.publish(me)
+                rep["published"] = me
+            seen = self.read(names)
+            rep["seen"] = sorted(h for h in seen if h != me)
+            cand = [h for h in rep["seen"]]
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                res = dict(zip(cand, ex.map(check_peer, cand)))
+            alive = [h for h in cand if res[h]["up"]]
+            now = int(time.time())
+
+            def put(sv):
+                for h in alive:
+                    if h not in sv:
+                        info = Where._from_host(h) or {}
+                        sv[h] = {"host": h, "region": info.get("region", ""), "service": "", "engine": "", "cred": "",
+                                 "ts": now, "first": seen[h], "manual": False, "via": "broadcast"}
+                        rep["added"].append(h)
+                if not rep["added"]:
+                    return False
+            self.reg.mutate(put)
+        except Exception as e:
+            rep["error"] = explain_run_error(e) if isinstance(e, urllib.error.HTTPError) else str(e)
+        return self._done(rep)
+
+    def _done(self, rep):
+        self.last = rep
+        return rep
 
 
 REGISTRY = Registry(STORE)
@@ -1339,23 +1518,29 @@ def warmup():
         load_endpoints()
     except Exception as e:
         log("warmup:", e)
-    auto_discover()
     beat(first=True)
 
 
 def auto_discover():
-    """Once at startup on Cloud Run: learn the real URL and register the sibling panels in the project."""
-    if not (DISCOVER_ON and os.environ.get("K_SERVICE")):
-        return
-    try:
-        rep = REGISTRY.discover()
-        if rep["error"]:
-            log("discovery:", rep["error"])
-        else:
-            log("discovery: own url %s, %d service(s) scanned, %d panel(s) found, %d new" % (
-                rep["own"] or "?", rep["scanned"], len(rep["found"]), len(rep["added"])))
-    except Exception as e:
-        log("discovery:", e)
+    """On startup and every BEACON_EVERY seconds: learn the real URL, register the project's sibling panels and
+    publish / read the cross-project broadcast. Never raises."""
+    first = True
+    while True:
+        try:
+            if DISCOVER_ON and (os.environ.get("K_SERVICE") or REGISTRY.beacon.code):
+                rep = REGISTRY.discover()
+                b = rep.get("broadcast") or {}
+                if first or rep["added"]:
+                    log("discovery: own url %s | project: %d service(s), %d panel(s) | broadcast: %s%s | %d new" % (
+                        rep["own"] or "?", rep["scanned"], len(rep["found"]),
+                        ("published " + b["published"]) if b.get("published") else "not published",
+                        (", " + str(len(b.get("seen", []))) + " seen") if b.get("seen") else "", len(rep["added"])))
+                    if rep["error"]:
+                        log("discovery:", rep["error"])
+        except Exception as e:
+            log("discovery:", e)
+        first = False
+        time.sleep(BEACON_EVERY)
 
 
 def beat(first=False):
@@ -1391,6 +1576,7 @@ def main():
     threading.Thread(target=flusher, daemon=True).start()
     threading.Thread(target=warmup, daemon=True).start()
     threading.Thread(target=registry_loop, daemon=True).start()
+    threading.Thread(target=auto_discover, daemon=True).start()
     log("listening on %s:%d  engine=%s  store=%s  index=%d bytes" % (
         BIND, PORT, ENGINE, STORE.mode, len(INDEX_RAW)))
     srv.serve_forever(poll_interval=0.5)
