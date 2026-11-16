@@ -56,3 +56,14 @@ Needs: `allUsers` sharing allowed on the bucket (an org policy may block it) and
   SSH users are real Unix users with a forwarding-only profile (Dropbear: `/bin/false`; OpenSSH: group `saeka-tunnel`).
 * Anyone who can open an open panel can create up to 50 logins; set `PANEL_KEY` if that is not what you want.
 * Not covered: the REALITY engine's own `/cert` (its Xray runs on the VM) and deploy_vm.py-only OpenVPN.
+
+## Panel: SSH only where SSH is deployed, one login for OpenVPN
+
+- Xray-only engines (Caddy, Envoy, Traefik, HAProxy, H2O, OpenResty): the panel shows no SSH link, no SSH
+  login and no SSH row in a created login, and creates no Unix users. A login there is a UUID (VLESS/VMess)
+  plus a password (Trojan/Shadowsocks).
+- SSH Gateway / REALITY: a created login is also the SSH user. OVPN relay, or any engine with an OpenVPN VM:
+  the same username and password also open the profile at `/cert`, and the login card shows the Cloud Run
+  host together with the VM IP:port.
+- Redeploying keeps the broadcast code: it defaults to the code the service already runs with, then to the
+  last one used from this machine (`~/.saeka-broadcast-code`), so a redeploy never starts a new group.

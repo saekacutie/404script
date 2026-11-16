@@ -784,11 +784,37 @@ setup_panel() {
     # Every deploy that uses the same code publishes its URL into one shared bucket whose name is
     # derived from the code; a later deploy (new account, new project) reads it and learns the URLs.
     BROADCAST_CODE=$(printf '%s' "${BROADCAST_CODE:-}" | tr -dc 'A-Za-z0-9_-')
+    # Default = the code this service already runs with (a redeploy must NOT start a new group),
+    # else the code last used from this machine (so deploys in other projects join the same group).
+    BC_FILE="${HOME:-.}/.saeka-broadcast-code"
+    BC_DEFAULT=$(gcloud run services describe "$SERVICE_NAME" --project="$PROJECT_ID" --region "${REGION:-us-central1}" \
+        --format=json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    for c in d["spec"]["template"]["spec"]["containers"]:
+        for e in c.get("env", []):
+            if e.get("name") == "PANEL_BROADCAST_CODE":
+                print("".join(ch for ch in str(e.get("value", "")) if ch.isalnum() or ch in "_-")[:64]); raise SystemExit
+except SystemExit:
+    pass
+except Exception:
+    pass' 2>/dev/null || true)
+    [ -n "$BC_DEFAULT" ] || BC_DEFAULT=$(tr -dc 'A-Za-z0-9_-' < "$BC_FILE" 2>/dev/null | head -c 64 || true)
     if [ -z "$BROADCAST_CODE" ]; then
-        read -r -p "$(echo -e "  ${CYAN}Broadcast code - use the SAME on every deploy, any project (blank = make a new one): ${RESET}")" BC_IN
+        if [ -n "$BC_DEFAULT" ]; then
+            read -r -p "$(echo -e "  ${CYAN}Broadcast code - same on every deploy, any project [${BC_DEFAULT}] (Enter = keep, or type another): ${RESET}")" BC_IN
+        else
+            read -r -p "$(echo -e "  ${CYAN}Broadcast code - use the SAME on every deploy, any project (blank = make a new one): ${RESET}")" BC_IN
+        fi
         BROADCAST_CODE=$(printf '%s' "$BC_IN" | tr -dc 'A-Za-z0-9_-')
+        [ -n "$BROADCAST_CODE" ] || BROADCAST_CODE="$BC_DEFAULT"
     fi
     [ -n "$BROADCAST_CODE" ] || BROADCAST_CODE=$( (openssl rand -hex 8 2>/dev/null || date +%s%N | sha256sum) | tr -dc 'a-f0-9' | cut -c1-16 || true)
+    if [ "${#BROADCAST_CODE}" -lt 8 ]; then
+        warn "Broadcast code '${BROADCAST_CODE}' is short: anyone who guesses it can list and join this group. 8+ random characters is safer."
+    fi
+    ( umask 077; printf '%s\n' "$BROADCAST_CODE" > "$BC_FILE" ) 2>/dev/null || true
     BEACON_BUCKET="saeka-bc-$(printf '%s' "saeka-beacon/v1:${BROADCAST_CODE}" | sha256sum | cut -c1-24)"
     beacon_http() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://storage.googleapis.com/storage/v1/b/${BEACON_BUCKET}/o?maxResults=1" 2>/dev/null || true; }
     BEACON_STATE=$(beacon_http)

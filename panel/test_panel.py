@@ -452,6 +452,39 @@ class T(unittest.TestCase):
             server.XRAY_CONFIG, server.ENGINE = saved[0], saved[1]
             os.environ.clear(); os.environ.update(saved[2]); server._cfg_cache.update(mtime=None, data=None)
 
+    def test_xray_only_deployments_show_no_ssh_and_ovpn_shows_one_login(self):
+        saved = (server.XRAY_CONFIG, server.ENGINE, dict(os.environ))
+        cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common", "config-noads.json")
+        try:
+            os.environ["SSH_USERS"] = "bob:pw"; os.environ.pop("OVPN_UPSTREAM_HOST", None)
+            server.XRAY_CONFIG = cfg; server._cfg_cache.update(mtime=None, data=None)
+            for eng in ("caddy", "envoy", "traefik", "haproxy", "h2o", "openresty"):
+                server.ENGINE = eng; server._cfg_cache.update(mtime=None, data=None)
+                eps = server.load_endpoints()[0]
+                self.assertNotIn("ssh", {e["family"] for e in eps}, eng)           # no SSH link, no SSH ticket
+                self.assertEqual(server.ssh_users(), [], eng)                       # no SSH login on the page
+                self.assertFalse(server.ovpn_on(), eng)
+                self.assertFalse(server.Accounts(server.Store()).system, eng)      # no Unix users are made either
+            # the SSH / OVPN engines are unchanged: same one login, shown for each protocol they run
+            server.XRAY_CONFIG = "/nonexistent/config.json"; server._cfg_cache.update(mtime=None, data=None)
+            server.ENGINE = "ovpn"; os.environ["OVPN_UPSTREAM_HOST"] = "203.0.113.9"; os.environ["OVPN_UPSTREAM_PORT"] = "1195"
+            self.assertTrue(server.ovpn_on()); self.assertEqual(server.ovpn_vm(), "203.0.113.9:1195")
+            ep = server.load_endpoints()[0][0]
+            self.assertEqual((ep["family"], ep["vm"]), ("ovpn", "203.0.113.9:1195"))   # Cloud Run path + VM IP together
+            os.environ.pop("PANEL_BUCKET", None)
+            a = server.Accounts(server.Store()); a.file = os.path.join(tempfile.mkdtemp(), "a.json")
+            a.dyn_file = os.path.join(tempfile.mkdtemp(), "d.json"); a.managed_file = os.path.join(tempfile.mkdtemp(), "m.json")
+            feat = a.listing()["features"]
+            self.assertEqual((feat["ovpn"], feat["ssh"], feat["xray"], feat["ovpn_vm"]), (True, False, False, "203.0.113.9:1195"))
+            made = a.create(1)[0]
+            with open(a.dyn_file) as fh:
+                self.assertIn(made["user"], json.load(fh))                  # the login /cert accepts is the one shown
+            server.ENGINE = "ssh"
+            self.assertEqual(a.listing()["features"]["ssh"], True)
+            self.assertIn("same username and password", a.listing()["note"])
+        finally:
+            server.XRAY_CONFIG, server.ENGINE = saved[0], saved[1]
+            os.environ.clear(); os.environ.update(saved[2]); server._cfg_cache.update(mtime=None, data=None)
 
 
 class FakeGCS3(FakeGCS):
@@ -531,6 +564,14 @@ class AccountsTests(unittest.TestCase):
         import base64
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "proxies", "common"))
         import cert_server
+        saved = {k: os.environ.get(k) for k in ("SAEKA_DYN_USERS", "SSH_USERS", "SSH_USERS_HASHED", "CERT_USERS_HASHED", "OVPN_USERS")}
+        old_dyn = cert_server.DYN_FILE
+
+        def restore():                       # never leak into other test modules in the same process
+            cert_server.DYN_FILE = old_dyn
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.addCleanup(restore)
         os.environ["SAEKA_DYN_USERS"] = a2.dyn_file; cert_server.DYN_FILE = a2.dyn_file
         for env in ("SSH_USERS", "SSH_USERS_HASHED", "CERT_USERS_HASHED", "OVPN_USERS"): os.environ.pop(env, None)
         hdr = lambda u, p: "Basic " + base64.b64encode(("%s:%s" % (u, p)).encode()).decode()

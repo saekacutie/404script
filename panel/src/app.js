@@ -355,7 +355,12 @@ function infoFor(ep, o) {
   const L = [['Protocol', net]];
   if (WSONLY[ep.family]) {
     L.push(['URL', 'wss://' + e.host + ep.path], ['Host', e.host], ['Path', ep.path]);
-    if (ep.family === 'ssh' && S.acctSel && S.ssh[0]) L.push(['Username', S.ssh[0].user], ['Password', S.ssh[0].password]);
+    if ((ep.family === 'ssh' || ep.family === 'ovpn') && S.ssh[0]) L.push(['Username', S.ssh[0].user], ['Password', S.ssh[0].password]);
+    if (ep.family === 'ovpn') {
+      L.push(['Cloud Run', e.host]);
+      if (ep.vm) L.push(['VM IP', ep.vm]);
+      L.push(['OpenVPN profile', 'https://' + e.host + '/cert']);
+    }
   } else {
     L.push(['Address', e.addr], ['Port', e.port], ['Host', e.host], ['SNI', e.sni]);
     L.push(ep.network === 'grpc' ? ['Service name', ep.service] : ['Path', ep.path]);
@@ -403,26 +408,33 @@ function applyCred() {                      /* the selected login replaces the d
   S.ssh = u ? [{ user: u.user, password: u.password }] : (S.sshRaw || []);
 }
 let delArm = '';
+function acctFeat() {                      /* what this deployment runs: decides which rows a login shows */
+  const f = (S.acct && S.acct.features) || {};
+  return { xray: f.xray !== undefined ? f.xray : S.epsRaw.some(e => e.cred), ssh: f.ssh !== undefined ? f.ssh : S.epsRaw.some(e => e.family === 'ssh'),
+           ovpn: f.ovpn !== undefined ? f.ovpn : S.epsRaw.some(e => e.family === 'ovpn'), vm: f.ovpn_vm || '' };
+}
 function renderAcct() {
-  const box = $('#acct'), a = S.acct;
+  const box = $('#acct'), a = S.acct, F = acctFeat();
   box.hidden = !a.enabled;
   if (!a.enabled) return;
   $('#acctNote').innerHTML = esc(a.note || '') + (a.error ? '<br><span style="color:var(--verm)">' + esc(a.error) + '</span>' : '');
   const list = a.users || [];
-  const head = '<div class="acct-empty">' + (list.length ? '' : 'No panel-made logins yet. Press <b>Create random login</b>: it gets a UUID for VLESS and VMess and a password for Trojan, Shadowsocks and SSH, and they all work on this server.') + '</div>';
+  const head = '<div class="acct-empty">' + (list.length ? '' : 'No panel-made logins yet. Press <b>Create random login</b>: ' + (F.xray ? 'it gets a UUID for VLESS and VMess and a password for Trojan and Shadowsocks' : 'it gets a username and password') + (F.ssh ? ' (also your SSH login)' : '') + (F.ovpn ? ' (also your OpenVPN login, the same user)' : '') + ', and they work on this server.') + '</div>';
   const kv = (k, v, i) => '<button class="btn" type="button" data-cp="' + i + '" title="Copy ' + esc(k) + '"><i>' + esc(k) + '</i><span>' + esc(v) + '</span></button>';
   const rows = list.map((u, i) => '<div class="acct-row' + (u.user === S.acctSel ? ' sel' : '') + '" data-u="' + esc(u.user) + '">' +
     '<div class="acct-who"><b>' + esc(u.user) + '</b><small>' + (u.user === S.acctSel ? 'in use for the links above' : ago(Date.now() / 1000 - u.ts) + ' ago') + '</small></div>' +
-    '<div class="acct-kv">' + kv('uuid', u.uuid, i + ':uuid') + kv('password', u.password, i + ':pw') + kv('ssh', u.user + ':' + u.password, i + ':ssh') + '</div>' +
+    '<div class="acct-kv">' + (F.xray ? kv('uuid', u.uuid, i + ':uuid') : '') + kv('password', u.password, i + ':pw') + (F.ssh ? kv('ssh', u.user + ':' + u.password, i + ':ssh') : '') +
+      (F.ovpn ? kv('openvpn', u.user + ':' + u.password, i + ':ovpn') : '') + '</div>' +
     '<div class="acct-act"><button class="btn' + (u.user === S.acctSel ? '' : ' pri') + '" type="button" data-use="' + esc(u.user) + '">' + (u.user === S.acctSel ? 'Use default' : 'Use') + '</button>' +
-    '<button class="btn" type="button" data-del="' + esc(u.user) + '">' + (delArm === u.user ? 'Sure?' : 'Delete') + '</button></div></div>').join('');
+    '<button class="btn" type="button" data-del="' + esc(u.user) + '">' + (delArm === u.user ? 'Sure?' : 'Delete') + '</button></div>' +
+    (F.ovpn ? '<div class="acct-vm">OpenVPN: <b>' + esc(location.host) + '</b> (Cloud Run)' + (F.vm ? ' + <b>' + esc(F.vm) + '</b> (VM IP)' : '') + ' &middot; <a href="/cert" target="_blank" rel="noopener">profile (/cert)</a></div>' : '') + '</div>').join('');
   const html = (list.length ? '' : head) + rows;
   if ($('#acctList').dataset.sig === html + '|' + S.acctSel + delArm) return;
   $('#acctList').dataset.sig = html + '|' + S.acctSel + delArm;
   $('#acctList').innerHTML = html;
   $$('[data-cp]', $('#acctList')).forEach(b => b.onclick = () => {
     const [i, k] = b.dataset.cp.split(':'), u = list[+i];
-    copyWith(b, k === 'uuid' ? u.uuid : k === 'pw' ? u.password : u.user + ':' + u.password, k === 'uuid' ? 'UUID' : k === 'pw' ? 'password' : 'SSH login');
+    copyWith(b, k === 'uuid' ? u.uuid : k === 'pw' ? u.password : u.user + ':' + u.password, k === 'uuid' ? 'UUID' : k === 'pw' ? 'password' : k === 'ovpn' ? 'OpenVPN login' : 'SSH login');
   });
   $$('[data-use]', $('#acctList')).forEach(b => b.onclick = () => {
     S.acctSel = S.acctSel === b.dataset.use ? '' : b.dataset.use; saveSel(S.acctSel);
@@ -472,7 +484,9 @@ function renderCreds() {
   if (vm) items.push(['VMess id', vm.cred.id, '']);
   if (tr) items.push(['Trojan password', tr.cred.password, '']);
   if (ss) items.push(['Shadowsocks password', ss.cred.password, ss.cred.method]);
-  (S.ssh || []).forEach(u => items.push(['SSH \u00B7 ' + u.user, u.password || '(empty)', 'tunnel user']));
+  const hasSsh = S.eps.some(e => e.family === 'ssh'), hasOvpn = S.eps.some(e => e.family === 'ovpn');
+  (S.ssh || []).forEach(u => items.push([(hasSsh ? 'SSH' : 'OpenVPN') + ' \u00B7 ' + u.user, u.password || '(empty)',
+    hasSsh && hasOvpn ? 'same login for SSH and OpenVPN' : hasOvpn ? 'login for the OpenVPN profile (/cert)' : 'tunnel user']));
   const html = items.map((it, i) => '<div class="cred"><h3>' + esc(it[0]) + '<i>live</i></h3><div class="v"><code title="' + esc(it[1]) + '">' + esc(it[1]) + '</code><button class="btn ico" type="button" data-cp="' + i + '" aria-label="Copy ' + esc(it[0]) + '"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="1"/><path d="M5 15V5a1 1 0 011-1h10"/></svg></button></div>' + (it[2] ? '<small>' + esc(it[2]) + '</small>' : '') + '</div>').join('');
   const box = $('#creds');
   if (box.dataset.sig !== html) { box.dataset.sig = html; box.innerHTML = html || '<div class="cred"><h3>No inbounds found</h3><small>The Xray config could not be read.</small></div>'; }

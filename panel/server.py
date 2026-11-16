@@ -257,6 +257,24 @@ def engine_support(variant):
     return True, ""
 
 
+def hide_ssh():
+    """Xray-only deployments (Caddy, Envoy, ...) show no SSH anywhere in the panel: no SSH link, no SSH
+    login, no SSH row in a created login. SSH Gateway and REALITY engines are the SSH products."""
+    return ENGINE in ("openresty", "haproxy", "caddy", "envoy", "h2o", "traefik")  # == XRAY_ENGINES
+
+
+def ovpn_on():
+    """OpenVPN is part of this deployment (a VM was attached, or it is the OVPN relay engine)."""
+    return ENGINE != "unknown" and not hide_ssh() and bool(os.environ.get("OVPN_UPSTREAM_HOST", "").strip())
+
+
+def ovpn_vm():
+    """host:port of the OpenVPN VM (the 'VM IP' half of Cloud Run + VM), or ''."""
+    host = os.environ.get("OVPN_UPSTREAM_HOST", "").strip()
+    port = "".join(c for c in os.environ.get("OVPN_UPSTREAM_PORT", "1194") if c.isdigit()) or "1194"
+    return "%s:%s" % (host, port) if host else ""
+
+
 def standalone_endpoints():
     """SSH Gateway / OVPN Relay / REALITY engines have no Xray config: describe the
     tunnels they do run, so the panel shows real passes instead of an empty list."""
@@ -267,6 +285,7 @@ def standalone_endpoints():
     if ENGINE in ("ssh", "ovpn", "reality") and os.environ.get("OVPN_UPSTREAM_HOST"):
         out.append({"tag": "ovpn-ws", "port": 2223, "network": "ws", "family": "ovpn", "variant": "ws",
                     "path": "/saeka-ovpn", "label": "OpenVPN over WebSocket", "supported": True,
+                    "vm": ovpn_vm(),
                     "note": "Profile download: /cert (same username and password)"})
     if ENGINE == "reality" and os.environ.get("TCP_UPSTREAM_HOST"):
         out.append({"tag": "tcp-ws", "port": 2225, "network": "ws", "family": "tcp", "variant": "ws",
@@ -292,6 +311,8 @@ def load_endpoints():
         settings = ib.get("settings", {}) or {}
         ep = {"tag": tag, "port": ib.get("port"), "network": net}
         if proto == "dokodemo-door":
+            if hide_ssh():
+                continue
             ep.update(family="ssh", variant="ws", path=(ss.get("wsSettings") or {}).get("path", "/saeka-ssh"),
                       label="SSH over WebSocket")
             ep["supported"], ep["note"] = True, ""
@@ -345,6 +366,8 @@ def probe_all(endpoints):
 
 def ssh_users():
     out = []
+    if hide_ssh():
+        return out
     for pair in filter(None, os.environ.get("SSH_USERS", os.environ.get("SSH_USERS_HASHED", "")).split(",")):
         user, _, pw = pair.partition(":")
         if user:
@@ -1315,7 +1338,7 @@ class Accounts:
         self.managed_file = os.environ.get("PANEL_MANAGED_FILE", "/tmp/saeka-managed-users.json")
         self.mode = "gcs" if self.bucket else "local"
         self.enabled = ENGINE in ACCOUNT_ENGINES
-        self.system = ENGINE in ("ssh", "reality") + XRAY_ENGINES      # Dropbear (ssh, reality) or OpenSSH (Xray engines)
+        self.system = ENGINE in ("ssh", "reality")      # Dropbear Unix users; Xray engines show no SSH, so none are made
         self.dropbear = ENGINE in ("ssh", "reality")
         self.xray_config = XRAY_CONFIG
         self._run = subprocess.run
@@ -1424,16 +1447,20 @@ class Accounts:
                 doc = {"users": self.users}
         users = [{"user": n, "password": e["pw"], "uuid": e["id"], "ts": e["ts"]} for n, e in sorted(doc["users"].items(), key=lambda kv: kv[1]["ts"])]
         if ENGINE == "ovpn":
-            note = "These logins unlock the OpenVPN profile download at /cert."
+            note = "One login = one username + password. It unlocks the OpenVPN profile (/cert) and is the same login you use on every OpenVPN link."
         elif self._xray_present():
-            note = "One login = one UUID (VLESS / VMess) + one password (Trojan / Shadowsocks / SSH). " \
+            note = "One login = one UUID (VLESS / VMess) + one password (Trojan / Shadowsocks). " \
                    "Creating or deleting one reloads Xray for ~2 seconds" + (
                        "; every server in the project picks it up within seconds." if self.mode == "gcs" else ".")
         elif self.mode == "gcs":
             note = "Shared by every server in this project; a new login can take a few seconds to reach all instances."
         else:
             note = "Stored on this instance only (no storage bucket) - keep max-instances at 1 for these to be reliable."
+        if ovpn_on() and ENGINE != "ovpn":
+            note += " The same username and password also open the OpenVPN profile (/cert)."
         return {"enabled": self.enabled, "mode": self.mode, "users": users, "max": MAX_ACCOUNTS, "note": note,
+                "features": {"xray": self._xray_present(), "ssh": ENGINE in ("ssh", "reality"), "ovpn": ovpn_on(),
+                             "ovpn_vm": ovpn_vm() if ovpn_on() else ""},
                 "error": self.err or self.sys_err}
 
     # ---- apply to this machine
