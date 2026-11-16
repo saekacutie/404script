@@ -960,7 +960,8 @@ function applyCred() {                      /* the selected login replaces the d
     if (e.family === 'vless' || e.family === 'vmess') c.id = u.uuid; else c.password = u.password;
     return Object.assign({}, e, { cred: c });
   });
-  S.ssh = u ? [{ user: u.user, password: u.password }] : (S.sshRaw || []);
+  const tunnel = S.eps.some(e => e.family === 'ssh' || e.family === 'ovpn');   /* Xray-only: no SSH/OpenVPN login anywhere */
+  S.ssh = !tunnel ? [] : u ? [{ user: u.user, password: u.password }] : (S.sshRaw || []);
 }
 let delArm = '';
 function acctFeat() {                      /* what this deployment runs: decides which rows a login shows */
@@ -1049,6 +1050,7 @@ function renderCreds() {
 }
 function renderLiveLine() {
   const c = S.cfg; if (!c) return;
+  const sub = document.querySelector('#access .sec-h p'); if (sub) sub.textContent = c.standalone ? 'One pass per tunnel this server runs.' : 'One pass per inbound, built live from the running Xray config.';
   const t = c.mtime ? ago(Date.now() / 1000 - c.mtime) : 'unknown';
   $('#liveLine').innerHTML = (c.standalone ? '<span>engine <b>' + esc(((S.server && S.server.engine) || 'standalone')) + '</b></span>' : '<span>config <b>' + esc(c.path.split('/').pop()) + '</b> modified ' + t + '</span>') + '<span><b>' + c.count + '</b> inbounds</span><span><b>' + c.up + '</b> listening</span>' +
     (c.error ? '<span style="color:var(--verm)">' + esc(c.error) + '</span>' : '');
