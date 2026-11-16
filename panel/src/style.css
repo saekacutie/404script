@@ -357,3 +357,6 @@ dialog.wide{width:min(720px,94vw)}
 @media (max-width:560px){.sv{grid-template-columns:auto minmax(0,1fr)}.sv-s{grid-column:1/-1;flex-direction:row;align-items:center;flex-wrap:wrap}}
 
 .acct-vm{grid-column:1/-1;font-size:.78rem;color:var(--muted);padding-top:.4rem}.acct-vm a{color:inherit;text-decoration:underline}
+
+.boot ol{display:none}.hud.bl{display:none}
+.live[hidden],.route[hidden]{display:none!important}

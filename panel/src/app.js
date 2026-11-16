@@ -213,8 +213,6 @@ function renderStoreNote() {
     const why = LAST_STORE_ERR ? ' <code>' + esc(LAST_STORE_ERR) + '</code>' : '';
     bits.push('<span class="warn"><b>Counter store unreachable</b>' + why + '</span>');
   }
-  else if (st.store === 'gcs') bits.push('Counters shared via <b>Cloud Storage</b>.');
-  else bits.push('Counters kept on <b>this node only</b>.');
   $('#storeNote').innerHTML = bits.join(' ');
   $('#storeNote').classList.toggle('warn', st.synced === false);
 }
@@ -224,7 +222,7 @@ function renderStats(st) {
   fOnline(st.online); fTotal(st.total); fToday(st.today); fUnique(st.unique);
   $('#peak').textContent = st.peak ? 'peak ' + st.peak : '';
   const d = st.since ? new Date(st.since * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : null;
-  $('#since').innerHTML = d ? 'Counting since <b>' + esc(d) + '</b> &middot; ' + (st.nodes > 1 ? '<b>' + st.nodes + '</b> nodes in sync' : 'one node') : '&nbsp;';
+  $('#since').innerHTML = d ? 'Since <b>' + esc(d) + '</b>' : '&nbsp;';
   renderChart(st.series || []);
   LAST_ST = st;
   renderStoreNote();
@@ -418,12 +416,12 @@ function renderAcct() {
   const box = $('#acct'), a = S.acct, F = acctFeat();
   box.hidden = !a.enabled;
   if (!a.enabled) return;
-  $('#acctNote').innerHTML = esc(a.note || '') + (a.error ? '<br><span style="color:var(--verm)">' + esc(a.error) + '</span>' : '');
+  $('#acctNote').innerHTML = (a.error ? '<br><span style="color:var(--verm)">' + esc(a.error) + '</span>' : '');
   const list = a.users || [];
-  const head = '<div class="acct-empty">' + (list.length ? '' : 'No panel-made logins yet. Press <b>Create random login</b>: ' + (F.xray ? 'it gets a UUID for VLESS and VMess and a password for Trojan and Shadowsocks' : 'it gets a username and password') + (F.ssh ? ' (also your SSH login)' : '') + (F.ovpn ? ' (also your OpenVPN login, the same user)' : '') + ', and they work on this server.') + '</div>';
+  const head = '<div class="acct-empty">' + (list.length ? '' : 'No logins yet.') + '</div>';
   const kv = (k, v, i) => '<button class="btn" type="button" data-cp="' + i + '" title="Copy ' + esc(k) + '"><i>' + esc(k) + '</i><span>' + esc(v) + '</span></button>';
   const rows = list.map((u, i) => '<div class="acct-row' + (u.user === S.acctSel ? ' sel' : '') + '" data-u="' + esc(u.user) + '">' +
-    '<div class="acct-who"><b>' + esc(u.user) + '</b><small>' + (u.user === S.acctSel ? 'in use for the links above' : ago(Date.now() / 1000 - u.ts) + ' ago') + '</small></div>' +
+    '<div class="acct-who"><b>' + esc(u.user) + '</b><small>' + (u.user === S.acctSel ? 'in use' : ago(Date.now() / 1000 - u.ts) + ' ago') + '</small></div>' +
     '<div class="acct-kv">' + (F.xray ? kv('uuid', u.uuid, i + ':uuid') : '') + kv('password', u.password, i + ':pw') + (F.ssh ? kv('ssh', u.user + ':' + u.password, i + ':ssh') : '') +
       (F.ovpn ? kv('openvpn', u.user + ':' + u.password, i + ':ovpn') : '') + '</div>' +
     '<div class="acct-act"><button class="btn' + (u.user === S.acctSel ? '' : ' pri') + '" type="button" data-use="' + esc(u.user) + '">' + (u.user === S.acctSel ? 'Use default' : 'Use') + '</button>' +
@@ -487,15 +485,14 @@ function renderCreds() {
   if (ss) items.push(['Shadowsocks password', ss.cred.password, ss.cred.method]);
   const hasSsh = S.eps.some(e => e.family === 'ssh'), hasOvpn = S.eps.some(e => e.family === 'ovpn');
   (S.ssh || []).forEach(u => items.push([(hasSsh ? 'SSH' : 'OpenVPN') + ' \u00B7 ' + u.user, u.password || '(empty)',
-    hasSsh && hasOvpn ? 'same login for SSH and OpenVPN' : hasOvpn ? 'login for the OpenVPN profile (/cert)' : 'tunnel user']));
-  const html = items.map((it, i) => '<div class="cred"><h3>' + esc(it[0]) + '<i>live</i></h3><div class="v"><code title="' + esc(it[1]) + '">' + esc(it[1]) + '</code><button class="btn ico" type="button" data-cp="' + i + '" aria-label="Copy ' + esc(it[0]) + '"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="1"/><path d="M5 15V5a1 1 0 011-1h10"/></svg></button></div>' + (it[2] ? '<small>' + esc(it[2]) + '</small>' : '') + '</div>').join('');
+    '']));
+  const html = items.map((it, i) => '<div class="cred"><h3>' + esc(it[0]) + '</h3><div class="v"><code title="' + esc(it[1]) + '">' + esc(it[1]) + '</code><button class="btn ico" type="button" data-cp="' + i + '" aria-label="Copy ' + esc(it[0]) + '"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="1"/><path d="M5 15V5a1 1 0 011-1h10"/></svg></button></div>' + (it[2] ? '<small>' + esc(it[2]) + '</small>' : '') + '</div>').join('');
   const box = $('#creds');
   if (box.dataset.sig !== html) { box.dataset.sig = html; box.innerHTML = html || '<div class="cred"><h3>No inbounds found</h3><small>The Xray config could not be read.</small></div>'; }
   $$('[data-cp]', box).forEach(b => b.onclick = () => copyWith(b, items[+b.dataset.cp][1], items[+b.dataset.cp][0]));
 }
 function renderLiveLine() {
   const c = S.cfg; if (!c) return;
-  const sub = document.querySelector('#access .sec-h p'); if (sub) sub.textContent = c.standalone ? 'One pass per tunnel this server runs.' : 'One pass per inbound, built live from the running Xray config.';
   const t = c.mtime ? ago(Date.now() / 1000 - c.mtime) : 'unknown';
   $('#liveLine').innerHTML = (c.standalone ? '<span>engine <b>' + esc(((S.server && S.server.engine) || 'standalone')) + '</b></span>' : '<span>config <b>' + esc(c.path.split('/').pop()) + '</b> modified ' + t + '</span>') + '<span><b>' + c.count + '</b> inbounds</span><span><b>' + c.up + '</b> listening</span>' +
     (c.error ? '<span style="color:var(--verm)">' + esc(c.error) + '</span>' : '');
@@ -706,7 +703,7 @@ function renderServers(d, err) {
   setSrvCount(list.filter(x => x.up).length);
   const up = list.filter(x => x.up).length;
   $('#srvLead').textContent = !list.length ? 'No servers found yet.' :
-    up + ' of ' + list.length + ' server' + (list.length === 1 ? '' : 's') + ' answering. Pick one to point every link at it' + (S.srv.store === 'gcs' ? '.' : ' (single-server registry: no shared bucket).');
+    up + ' of ' + list.length + ' server' + (list.length === 1 ? '' : 's') + ' answering';
   ul.innerHTML = list.map(x => {
     const st = x.up ? '<span class="pill up"><span class="dot"></span>' + (x.self ? 'online' : x.ms + ' ms') + '</span>' : '<span class="pill down"><span class="dot"></span>' + esc(x.err || 'down') + '</span>';
     const tags = (x.self ? '<span class="tag">this server</span>' : '') + (x.same_login ? '' : '<span class="tag bad">different login</span>') + (x.manual ? '<span class="tag">added</span>' : '');
