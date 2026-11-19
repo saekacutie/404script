@@ -689,5 +689,84 @@ class AccountsTests(unittest.TestCase):
             server.ACCOUNTS, server.OPEN, server.ENGINE = saved
 
 
+class FakeAPI:
+    """Stands in for `xray api`: online IPs per login + the block rules the enforcer installs."""
+    def __init__(self): self.online_now, self.rules_now, self.log = {}, {}, []
+    def present(self): return True
+    def up(self): return True
+    def online(self): return {k: dict(v) for k, v in self.online_now.items()}
+    def rules(self): return set(self.rules_now)
+    def block(self, tag, email, ip): self.rules_now[tag] = (email, ip); self.log.append(("block", ip))
+    def unblock(self, tag): self.rules_now.pop(tag, None); self.log.append(("unblock", tag))
+
+
+class Lock(unittest.TestCase):
+    def setUp(self):
+        self.old = (server.ENGINE, server.LOCK_GRACE, os.environ.get("PANEL_LOCK_FILE"))
+        server.ENGINE = "caddy"; server.LOCK_GRACE = 30
+        os.environ["PANEL_LOCK_FILE"] = os.path.join(tempfile.mkdtemp(), "lock.json")
+        class A: users = {"bob123": {}}
+        self.api = FakeAPI(); self.E = server.Enforcer(A(), self.api)
+        self.mail = "bob123" + server.XRAY_TAG
+
+    def tearDown(self):
+        server.ENGINE, server.LOCK_GRACE = self.old[0], self.old[1]
+        os.environ.pop("PANEL_LOCK_FILE", None) if self.old[2] is None else os.environ.update(PANEL_LOCK_FILE=self.old[2])
+
+    def at(self, t, **ips):
+        self.api.online_now[self.mail] = {ip.replace("_", "."): t for ip in ips}
+        return self.E.tick(now=t)
+
+    def test_first_device_owns_second_is_blocked(self):
+        self.assertEqual(self.at(1000, **{"8_8_8_8": 1})[0][0], "owner")
+        acts = self.at(1002, **{"8_8_8_8": 1, "1_1_1_1": 1})
+        self.assertEqual([a[:2] for a in acts if a[0] == "block"], [("block", "bob123")])
+        self.assertIn("sp-lock-bob123-1.1.1.1", self.api.rules_now)
+        self.assertEqual(self.E.info("bob123")["state"], "guarded")
+        self.assertEqual(self.E.info("bob123")["rejected"], 1)
+        self.at(1004, **{"8_8_8_8": 1, "1_1_1_1": 1})                 # no duplicate rule, no flip of the owner
+        self.assertEqual(len(self.api.rules_now), 1); self.assertEqual(self.E.st["bob123"]["owner"], "8.8.8.8")
+
+    def test_owner_leaves_lock_releases_then_next_wins(self):
+        self.at(1000, **{"8_8_8_8": 1}); self.at(1002, **{"8_8_8_8": 1, "1_1_1_1": 1})
+        self.at(1010, **{"1_1_1_1": 1})                                # owner silent but inside the grace period
+        self.assertEqual(self.E.st["bob123"]["owner"], "8.8.8.8")
+        acts = self.at(1040, **{"1_1_1_1": 1})                         # grace over
+        self.assertEqual(self.E.st["bob123"]["owner"], "1.1.1.1"); self.assertEqual(self.api.rules_now, {})
+        self.assertIn(("release", "bob123", "8.8.8.8"), acts)
+
+    def test_proxy_and_private_addresses_are_never_judged(self):
+        self.at(1000, **{"169_254_8_1": 1, "127_0_0_1": 1, "10_0_0_5": 1})
+        self.assertIsNone(self.E.st["bob123"]["owner"]); self.assertEqual(self.api.rules_now, {})
+
+    def test_deleted_login_drops_rules(self):
+        self.at(1000, **{"8_8_8_8": 1}); self.at(1002, **{"8_8_8_8": 1, "1_1_1_1": 1})
+        self.E.accounts.users.clear(); self.E.tick(now=1004)
+        self.assertEqual(self.api.rules_now, {}); self.assertNotIn("bob123", self.E.st)
+
+    def test_state_survives_panel_restart_and_orphans_are_cleaned(self):
+        self.at(1000, **{"8_8_8_8": 1}); self.at(1002, **{"8_8_8_8": 1, "1_1_1_1": 1})
+        E2 = server.Enforcer(self.E.accounts, self.api)                # panel restarted, Xray (and its rules) kept running
+        self.assertEqual(E2.st["bob123"]["owner"], "8.8.8.8")
+        self.api.rules_now["sp-lock-ghost-9.9.9.9"] = ("x", "9.9.9.9")
+        E2.rule_sync = 0; E2.tick(now=1010)
+        self.assertNotIn("sp-lock-ghost-9.9.9.9", self.api.rules_now); self.assertIn("sp-lock-bob123-1.1.1.1", self.api.rules_now)
+
+    def test_off_on_non_xray_engines(self):
+        server.ENGINE = "ssh"
+        self.assertFalse(self.E.enabled); self.assertEqual(self.E.tick(now=1000), [])
+
+
+class AduParse(unittest.TestCase):
+    def test_adu_failure_text_is_an_error_even_with_exit_0(self):
+        api = server.XrayAPI()
+        frag = lambda: [{"tag": "vless-ws", "protocol": "vless", "settings": {"clients": [{"id": "x", "email": "a@sp.saeka"}]}}]
+        api.run = lambda args, timeout=5: "processing inbound: vless-ws\nfailed to build config: no Port(s) set\nAdded 0 user(s) in total.\n"
+        with self.assertRaises(RuntimeError):
+            api.add_users(frag())
+        api.run = lambda args, timeout=5: "processing inbound: vless-ws\nadd user: a@sp.saeka\nresult: ok\nAdded 1 user(s) in total.\n"
+        api.add_users(frag())                                          # no exception
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

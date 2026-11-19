@@ -5,6 +5,10 @@
         # Enables cleartext HTTP/2 (h2c) alongside HTTP/1.1 on the same
         # listener - this is the piece nginx structurally cannot do.
         protocols h1 h2c
+        # The only thing in front of this container is Cloud Run's front end, which puts the real
+        # client address in X-Forwarded-For. Trust it so Caddy keeps that header for Xray (the
+        # one-device-per-login lock reads it) instead of replacing it with the proxy's own address.
+        trusted_proxies static 0.0.0.0/0 ::/0
     }
 }
 

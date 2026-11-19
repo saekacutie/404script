@@ -67,7 +67,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -99,7 +102,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -133,7 +139,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -198,7 +207,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -231,7 +243,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -266,7 +281,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -332,7 +350,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -365,7 +386,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -400,7 +424,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -466,7 +493,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       }
     },
@@ -492,7 +522,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       }
     },
@@ -520,7 +553,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       }
     },
@@ -573,7 +609,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -608,7 +647,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -643,7 +685,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       },
       "sniffing": {
@@ -678,7 +723,10 @@
           "tcpFastOpen": true,
           "tcpNoDelay": true,
           "tcpKeepAliveInterval": 15,
-          "tcpKeepAliveIdle": 30
+          "tcpKeepAliveIdle": 30,
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
       }
     },
@@ -697,7 +745,21 @@
         "network": "ws",
         "wsSettings": {
           "path": "/saeka-ssh"
+        },
+        "sockopt": {
+          "trustedXForwardedFor": [
+            "X-Forwarded-For"
+          ]
         }
+      }
+    },
+    {
+      "tag": "api-in",
+      "listen": "127.0.0.1",
+      "port": 10085,
+      "protocol": "dokodemo-door",
+      "settings": {
+        "address": "127.0.0.1"
       }
     }
   ],
@@ -725,29 +787,9 @@
       {
         "type": "field",
         "inboundTag": [
-          "trojan-ws",
-          "trojan-hu",
-          "trojan-xh",
-          "trojan-grpc",
-          "vmess-ws",
-          "vmess-hu",
-          "vmess-xh",
-          "vmess-grpc",
-          "vless-ws",
-          "vless-hu",
-          "vless-xh",
-          "vless-grpc",
-          "ss-ws",
-          "ss-hu",
-          "ss-xh",
-          "ss-grpc",
-          "trojan-h2",
-          "vmess-h2",
-          "vless-h2",
-          "ss-h2",
-          "ssh-ws"
+          "api-in"
         ],
-        "outboundTag": "direct"
+        "outboundTag": "api"
       }
     ]
   },
@@ -758,12 +800,22 @@
         "connIdle": 3600,
         "uplinkOnly": 30,
         "downlinkOnly": 60,
-        "bufferSize": 1024
+        "bufferSize": 1024,
+        "statsUserOnline": true
       }
     },
     "system": {
       "statsInboundUplink": false,
       "statsInboundDownlink": false
     }
+  },
+  "stats": {},
+  "api": {
+    "tag": "api",
+    "services": [
+      "StatsService",
+      "RoutingService",
+      "HandlerService"
+    ]
   }
 }

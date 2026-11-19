@@ -1007,7 +1007,9 @@ elif [ "$PROXY_ENV" == "reality" ]; then
     fi
 else
     setup_panel
-    ENV_VARS="ADS_MODE=${ADS_MODE}${PANEL_KEY:+,PANEL_KEY=${PANEL_KEY}},PANEL_BUCKET=${PANEL_BUCKET},PANEL_OBJECT=${PANEL_OBJECT},PANEL_BROADCAST_CODE=${BROADCAST_CODE}"
+    # PANEL_RANDOM_ONLY=1: the fixed deploy-time login is removed at start, so only the random logins the
+    # panel generates can connect (and each one works for a single device at a time).
+    ENV_VARS="ADS_MODE=${ADS_MODE}${PANEL_KEY:+,PANEL_KEY=${PANEL_KEY}},PANEL_BUCKET=${PANEL_BUCKET},PANEL_OBJECT=${PANEL_OBJECT},PANEL_BROADCAST_CODE=${BROADCAST_CODE},PANEL_RANDOM_ONLY=1"
 fi
 if [ "$STANDALONE" -eq 1 ]; then
     # SSH / OVPN / REALITY engines carry the panel too (run.app opens it in a browser).
@@ -1213,7 +1215,7 @@ except Exception: pass' 2>/dev/null || true)
     if [ -n "$PANEL_KEY" ]; then
         echo -e "  ${CYAN}ACCESS KEY ${GREEN}${PANEL_KEY}${RESET}   ${YELLOW}(save it - needed to unlock credentials)${RESET}"
     else
-        echo -e "  ${CYAN}ACCESS     ${GREEN}open - no password${RESET}   ${YELLOW}(use \"Create random login\" in the panel for UUID/password/SSH logins)${RESET}"
+        echo -e "  ${CYAN}ACCESS     ${GREEN}open - no password${RESET}   ${YELLOW}(open the panel, choose protocol and transport, and it generates a random login)${RESET}"
     fi
     if [ "$PANEL_UP" = "yes" ]; then
         echo -e "  ${CYAN}STATUS     ${GREEN}panel is answering${RESET}"

@@ -17,6 +17,7 @@
   </a>
   <span class="sp"></span>
   <div class="status" id="status" role="status"><span class="dot"></span><span id="stText">connecting</span></div>
+  <button class="btn pri" id="hdrFind" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><span>Find servers</span><em id="hdrCount" hidden></em></button>
   <button class="btn" id="btnLock" type="button">Unlock</button>
 </header>
 
@@ -50,61 +51,58 @@
         <div class="hud bl" id="hudC">&nbsp;</div>
         <div class="globe-actions">
           <button class="btn" id="recenter" type="button" aria-label="Recenter globe on the server"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>Recenter</button>
-          <button class="btn" id="srvAll" type="button" aria-label="Show every server">Servers</button>
           <button class="btn pri" id="findServer" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>Find server<em id="srvCount" hidden></em></button>
         </div>
       </div>
     </div>
   </section>
 
+  <section class="sec rv" id="serversSec" aria-labelledby="hSrv" hidden>
+    <div class="sec-h"><h2 id="hSrv">Servers</h2><span class="srv-lead" id="srvLead" role="status"></span><span class="sp"></span>
+      <button class="btn" id="srvScan" type="button">Scan again</button></div>
+    <ul class="srv" id="srvList"></ul>
+    <form class="srv-add" id="srvAdd" autocomplete="off">
+      <input class="inp" id="srvHost" placeholder="add a server: name-123456789.region.run.app" spellcheck="false" aria-label="Add a run.app host">
+      <button class="btn" type="submit">Add</button>
+    </form>
+    <div class="err" id="srvErr" role="alert"></div>
+  </section>
+
   <section class="sec rv" id="access" aria-labelledby="hAccess">
-    <div class="sec-h">
-      <h2 id="hAccess">Boarding passes</h2>
-      <span class="sp"></span>
-      <button class="btn pri" id="copyAll" type="button" hidden>Copy shown links</button>
-    </div>
+    <div class="sec-h"><h2 id="hAccess">Connect</h2></div>
     <div id="accessBody" class="lock">
       <div id="unlocked" hidden>
-        <div class="creds" id="creds"></div>
-        <div class="acct" id="acct" hidden>
-          <div class="acct-h">
-            <div><h3>Your logins</h3><p id="acctNote"></p></div>
-            <button class="btn pri" id="acctNew" type="button">Create random login</button>
+        <div class="wiz">
+          <ol class="wiz-steps" id="wizSteps"></ol>
+          <div class="wiz-line" aria-hidden="true"><i id="wizFill"></i></div>
+          <div class="wiz-pane" id="wizPane"></div>
+        </div>
+        <details class="conn" id="connDet">
+          <summary>Connection</summary>
+          <div class="bar">
+            <label class="fld w2"><span>Server (Host header)</span>
+              <span class="row"><input class="inp" id="fHost" spellcheck="false" autocomplete="off"><button class="btn ico" id="fFind" type="button" aria-label="Find servers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button></span></label>
+            <label class="fld"><span>Address</span><select class="inp" id="fAddrMode"></select></label>
+            <label class="fld"><span>SNI</span><select class="inp" id="fSniMode"></select></label>
+            <label class="fld"><span>Port</span><input class="inp" id="fPort" inputmode="numeric" autocomplete="off"></label>
+            <label class="fld"><span>Fingerprint</span>
+              <select class="inp" id="fFp"><option>chrome</option><option>firefox</option><option>safari</option><option>ios</option><option>android</option><option>edge</option><option>random</option></select></label>
+            <label class="fld cw" id="wAddr" hidden><span>Custom address</span><input class="inp" id="fAddr" spellcheck="false" autocomplete="off" placeholder="host or IP"></label>
+            <label class="fld cw" id="wSni" hidden><span>Custom SNI</span><input class="inp" id="fSni" spellcheck="false" autocomplete="off" placeholder="host name"></label>
+            <label class="chk"><input type="checkbox" id="fInsecure"><span>Skip certificate check</span></label>
+            <button class="btn" id="fReset" type="button">Reset</button>
           </div>
-          <div class="acct-list" id="acctList"></div>
-        </div>
-        <div class="live" id="liveLine" hidden></div>
-        <div class="bar">
-          <label class="fld w2"><span>Server (Host header)</span>
-            <span class="row"><input class="inp" id="fHost" spellcheck="false" autocomplete="off"><button class="btn ico" id="fFind" type="button" aria-label="Find servers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></button></span></label>
-          <label class="fld"><span>Address</span>
-            <select class="inp" id="fAddrMode"></select></label>
-          <label class="fld"><span>SNI</span>
-            <select class="inp" id="fSniMode"></select></label>
-          <label class="fld"><span>Port</span><input class="inp" id="fPort" inputmode="numeric" autocomplete="off"></label>
-          <label class="fld"><span>Fingerprint</span>
-            <select class="inp" id="fFp"><option>chrome</option><option>firefox</option><option>safari</option><option>ios</option><option>android</option><option>edge</option><option>random</option></select></label>
-          <label class="fld cw" id="wAddr" hidden><span>Custom address</span><input class="inp" id="fAddr" spellcheck="false" autocomplete="off" placeholder="host or IP"></label>
-          <label class="fld cw" id="wSni" hidden><span>Custom SNI</span><input class="inp" id="fSni" spellcheck="false" autocomplete="off" placeholder="host name"></label>
-          <label class="chk"><input type="checkbox" id="fInsecure"><span>Skip certificate check</span></label>
-          <button class="btn" id="fReset" type="button">Reset</button>
-        </div>
-        <p class="route" id="route" hidden></p>
-        <div class="filters">
-          <div class="grp"><span>Protocol</span><div class="chips" id="fFam"></div></div>
-          <div class="grp"><span>Transport</span><div class="chips" id="fVar"></div></div>
-        </div>
-        <div class="tix" id="tix"></div>
+          <p class="route" id="route" hidden></p>
+        </details>
       </div>
       <div id="lockedView">
-        <div class="tix" aria-hidden="true">
-          <div class="tk" data-f="vless"><div class="tk-main"><div class="tk-h"><b>vless</b><span>ws</span></div><p class="tk-p">/xxxxxxxxxxxx</p><p class="tk-u">vless://xxxxxxxx-xxxx-xxxx@host:443?encryption=none&amp;security=tls&amp;type=ws</p></div><div class="tk-stub"><span class="btn">Copy</span></div></div>
-          <div class="tk" data-f="vmess"><div class="tk-main"><div class="tk-h"><b>vmess</b><span>ws</span></div><p class="tk-p">/xxxxxxxxxxxx</p><p class="tk-u">vmess://eyJ2IjoiMiIsInBzIjoieHh4eHh4eHgiLCJhZGQiOiJob3N0Iiwi</p></div><div class="tk-stub"><span class="btn">Copy</span></div></div>
-          <div class="tk" data-f="trojan"><div class="tk-main"><div class="tk-h"><b>trojan</b><span>ws</span></div><p class="tk-p">/xxxxxxxxxxxx</p><p class="tk-u">trojan://xxxxxxxx@host:443?security=tls&amp;type=ws</p></div><div class="tk-stub"><span class="btn">Copy</span></div></div>
+        <div class="picks ghost" aria-hidden="true">
+          <div class="pick"><b>VLESS</b><small>WS &middot; XHTTP</small></div>
+          <div class="pick"><b>Trojan</b><small>WS &middot; gRPC</small></div>
+          <div class="pick"><b>SSH</b><small>WS</small></div>
         </div>
         <div class="lock-cta">
-          <h3>Credentials are locked</h3>
-          <p>Enter the access key to reveal credentials and links.</p>
+          <h3>Locked</h3>
           <button class="btn pri" id="ctaUnlock" type="button">Unlock panel</button>
         </div>
       </div>
@@ -154,20 +152,6 @@
       <button class="btn pri" id="loginGo" type="submit">Unlock</button>
     </div>
   </form>
-</dialog>
-
-<dialog id="dlgSrv" class="wide" aria-labelledby="dlgSrvT">
-  <div class="dl-h"><h3 id="dlgSrvT">Find server</h3><button class="btn ico" type="button" data-close aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-  <div class="dl-b">
-    <p id="srvLead">Looking for servers deployed with this panel&hellip;</p>
-    <ul class="srv" id="srvList"></ul>
-    <form class="srv-add" id="srvAdd" autocomplete="off">
-      <input class="inp" id="srvHost" placeholder="name-123456789.region.run.app" spellcheck="false" aria-label="Add a run.app host">
-      <button class="btn" type="submit">Add</button>
-    </form>
-    <div class="err" id="srvErr" role="alert"></div>
-    <div class="dl-a"><button class="btn pri" id="srvScan" type="button">Scan again</button></div>
-  </div>
 </dialog>
 
 <dialog id="dlgQr" aria-labelledby="dlgQrT">

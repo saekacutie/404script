@@ -310,6 +310,8 @@ def load_endpoints():
         net = ss.get("network", "tcp")
         settings = ib.get("settings", {}) or {}
         ep = {"tag": tag, "port": ib.get("port"), "network": net}
+        if tag == "api-in":                       # Xray's own control port, never a user route
+            continue
         if proto == "dokodemo-door":
             if hide_ssh():
                 continue
@@ -1435,6 +1437,7 @@ class Accounts:
         doc = self.mutate(rm)
         if not found:
             raise ValueError("no such login")
+        ENFORCER.forget(name)
         self.apply(doc["users"])
 
     def listing(self):
@@ -1445,12 +1448,13 @@ class Accounts:
             except Exception as e:
                 self.err = explain_gcs_error(e)
                 doc = {"users": self.users}
-        users = [{"user": n, "password": e["pw"], "uuid": e["id"], "ts": e["ts"]} for n, e in sorted(doc["users"].items(), key=lambda kv: kv[1]["ts"])]
+        users = [{"user": n, "password": e["pw"], "uuid": e["id"], "ts": e["ts"], "live": ENFORCER.info(n)}
+                 for n, e in sorted(doc["users"].items(), key=lambda kv: kv[1]["ts"])]
         if ENGINE == "ovpn":
             note = "One login = one username + password. It unlocks the OpenVPN profile (/cert) and is the same login you use on every OpenVPN link."
         elif self._xray_present():
             note = "One login = one UUID (VLESS / VMess) + one password (Trojan / Shadowsocks). " \
-                   "Creating or deleting one reloads Xray for ~2 seconds" + (
+                   "One login works for one device at a time" + (
                        "; every server in the project picks it up within seconds." if self.mode == "gcs" else ".")
         elif self.mode == "gcs":
             note = "Shared by every server in this project; a new login can take a few seconds to reach all instances."
@@ -1461,6 +1465,8 @@ class Accounts:
         return {"enabled": self.enabled, "mode": self.mode, "users": users, "max": MAX_ACCOUNTS, "note": note,
                 "features": {"xray": self._xray_present(), "ssh": ENGINE in ("ssh", "reality"), "ovpn": ovpn_on(),
                              "ovpn_vm": ovpn_vm() if ovpn_on() else ""},
+                "lock": ENFORCER.status() if self._xray_present() else {"on": False},
+                "random_only": os.environ.get("PANEL_RANDOM_ONLY", "") == "1",
                 "error": self.err or self.sys_err}
 
     # ---- apply to this machine
@@ -1497,28 +1503,38 @@ class Accounts:
         return ENGINE in XRAY_ENGINES and os.path.exists(self.xray_config)
 
     def apply_xray(self, users, restart=True):
-        """Add the panel-made logins to every Xray inbound's client list (deploy-time clients are left alone)
-        and reload Xray when - and only when - that changes the file. Returns True if the config changed."""
+        """Make Xray's clients match the panel-made logins. Deploy-time clients are left alone unless
+        PANEL_RANDOM_ONLY=1 (then only panel-made, random logins can connect). Adding/removing a login is done
+        live through Xray's API, so nobody's connection drops; a restart is only the fallback.
+        Returns True if the config file changed."""
         with open(self.xray_config, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
+        old_managed, other_changed, add_ibs = set(), False, []
+        random_only = os.environ.get("PANEL_RANDOM_ONLY", "") == "1"
         for ib in cfg.get("inbounds", []):
             proto = ib.get("protocol")
             if proto not in ("vless", "vmess", "trojan", "shadowsocks"):
                 continue
             st = ib.setdefault("settings", {})
-            keep = [c for c in (st.get("clients") or []) if not str(c.get("email", "")).endswith(XRAY_TAG)]
+            cur = st.get("clients") or []
+            old_managed |= {c.get("email") for c in cur if str(c.get("email", "")).endswith(XRAY_TAG)}
+            keep = [c for c in cur if not str(c.get("email", "")).endswith(XRAY_TAG)]
             method = next((c.get("method") for c in keep if c.get("method")), "aes-256-gcm")
+            if random_only and keep:
+                keep, other_changed = [], True
+            mine = []
             for n, e in users.items():
                 tag = n + XRAY_TAG
                 if proto == "vless":
-                    keep.append({"id": e["id"], "email": tag})
+                    mine.append({"id": e["id"], "email": tag})
                 elif proto == "vmess":
-                    keep.append({"id": e["id"], "alterId": 0, "email": tag})
+                    mine.append({"id": e["id"], "alterId": 0, "email": tag})
                 elif proto == "trojan":
-                    keep.append({"password": e["pw"], "email": tag})
+                    mine.append({"password": e["pw"], "email": tag})
                 else:
-                    keep.append({"password": e["pw"], "method": method, "email": tag})
-            st["clients"] = keep
+                    mine.append({"password": e["pw"], "method": method, "email": tag})
+            st["clients"] = keep + mine
+            add_ibs.append((ib, proto, mine))
         new = json.dumps(cfg, indent=2)
         try:
             with open(self.xray_config, "r", encoding="utf-8") as fh:
@@ -1527,8 +1543,30 @@ class Accounts:
         except (OSError, ValueError):
             pass
         write_private(self.xray_config, new, mode=0o644)
-        if restart:
-            self.restart_xray()
+        if not restart:
+            return True
+        new_managed = {n + XRAY_TAG for n in users}
+        if not other_changed and XRAYAPI.present() and XRAYAPI.up():
+            try:
+                for email in sorted(old_managed - new_managed):
+                    for ib, _, _ in add_ibs:
+                        try:
+                            XRAYAPI.remove_user(ib["tag"], email)
+                        except Exception:
+                            pass                      # already gone from that inbound
+                for email in sorted(new_managed - old_managed):
+                    frag = []
+                    for ib, proto, mine in add_ibs:
+                        c = [x for x in mine if x["email"] == email]
+                        settings = {"clients": c}
+                        if proto == "vless":
+                            settings["decryption"] = "none"
+                        frag.append({"tag": ib["tag"], "protocol": proto, "settings": settings})
+                    XRAYAPI.add_users(frag)
+                return True
+            except Exception as e:
+                log("live user update failed (%s) - reloading Xray instead" % e)
+        self.restart_xray()
         return True
 
     def restart_xray(self):
@@ -1612,6 +1650,242 @@ class Accounts:
         self.synced = time.time()
 
 
+# --------------------------------------------------------------------------
+# Live Xray control (no restarts) + "one login = one device".
+#
+# Xray runs with its gRPC API on 127.0.0.1:10085 (never routed from outside). The panel uses the
+# `xray api` CLI to add/remove users live and to read which client IPs each panel-made login is
+# connected from. First device to connect owns the login; any other IP using the same login gets a
+# routing rule (user + source IP -> blackhole), so it has no connectivity while the owner keeps going.
+# When the owner has been gone for LOCK_GRACE seconds the lock is released and the next one wins.
+# Only public client IPs are judged: proxies (127.x / 169.254.x) are never blocked.
+# --------------------------------------------------------------------------
+LOCK_GRACE = int(os.environ.get("PANEL_LOCK_GRACE", "45"))
+LOCK_ON = os.environ.get("PANEL_LOCK", "1") != "0"
+
+
+class XrayAPI:
+    def __init__(self):
+        self.addr = os.environ.get("XRAY_API", "127.0.0.1:10085")
+        self.bin = os.environ.get("XRAY_BIN") or shutil.which("xray") or "/usr/local/bin/xray"
+
+    def present(self):
+        return os.path.exists(self.bin)
+
+    def run(self, args, timeout=5):
+        cmd = [self.bin, "api"] + list(args)
+        env = dict(os.environ)
+        env.setdefault("XRAY_LOCATION_ASSET", os.environ.get("XRAY_LOCATION_ASSET", "/usr/local/share/xray"))
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
+        out = r.stdout.decode("utf-8", "replace")
+        if r.returncode != 0 or "failed to dial" in out:
+            raise RuntimeError((out + r.stderr.decode("utf-8", "replace")).strip()[:200] or "xray api failed")
+        return out
+
+    def up(self):
+        try:
+            self.run(["lsi", "--server=" + self.addr], 3)
+            return True
+        except Exception:
+            return False
+
+    def _tmp(self, obj):
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".json", prefix="spx-")
+        with os.fdopen(fd, "w") as fh:
+            json.dump(obj, fh)
+        return path
+
+    def add_users(self, inbounds):
+        """inbounds: [{tag, protocol, settings:{clients:[...]}}]"""
+        for ib in inbounds:                       # adu parses a full inbound: it insists on a listen/port, then ignores them
+            ib.setdefault("listen", "127.0.0.1")
+            ib.setdefault("port", 1)
+        path = self._tmp({"inbounds": inbounds})
+        try:
+            out = self.run(["adu", "--server=" + self.addr, path])
+        finally:
+            os.unlink(path)
+        # `xray api adu` exits 0 even when it failed, so the real answer is in its text
+        m = re.search(r"Added (\d+) user", out)
+        want = sum(len((ib.get("settings") or {}).get("clients") or []) for ib in inbounds)
+        if not m or int(m.group(1)) < want:
+            raise RuntimeError("Xray took %s of %d users: %s" % (m.group(1) if m else 0, want, out.strip()[-160:]))
+
+    def remove_user(self, tag, email):
+        self.run(["rmu", "--server=" + self.addr, "-tag=" + tag, email])
+
+    def online(self):
+        """{email: {ip: lastSeen}}"""
+        d = json.loads(self.run(["statsonlineiplist", "--server=" + self.addr, "-all"]) or "{}")
+        out = {}
+        for u in d.get("users", []) or []:
+            out[u.get("email", "")] = {i.get("ip"): int(i.get("lastSeen", 0)) for i in (u.get("ips") or []) if i.get("ip")}
+        return out
+
+    def rules(self):
+        d = json.loads(self.run(["lsrules", "--server=" + self.addr]) or "{}")
+        return {r.get("ruleTag") for r in d.get("rules", []) if r.get("ruleTag")}
+
+    def block(self, tag, email, ip):
+        path = self._tmp({"routing": {"rules": [{"ruleTag": tag, "type": "field", "user": [email],
+                                                  "source": [ip], "outboundTag": "block"}]}})
+        try:
+            self.run(["adrules", "--server=" + self.addr, "-append", path])   # -append: never replace the api rule
+        finally:
+            os.unlink(path)
+
+    def unblock(self, tag):
+        self.run(["rmrules", "--server=" + self.addr, tag])
+
+
+XRAYAPI = XrayAPI()
+
+
+def mask_ip(ip):
+    if ":" in ip:
+        return ":".join(ip.split(":")[:2]) + ":*"
+    p = ip.split(".")
+    return ".".join(p[:2]) + ".*.*" if len(p) == 4 else ip
+
+
+class Enforcer:
+    def __init__(self, accounts, api):
+        self.accounts, self.api = accounts, api
+        self.lock = threading.RLock()
+        self.st = {}                 # login -> state
+        self.ok = None               # Xray API reachable?
+        self.seen_ip = False         # have we ever seen a client IP (proves real IPs reach Xray)?
+        self.rule_sync = 0.0
+        self.err = ""
+        self.file = os.environ.get("PANEL_LOCK_FILE", "/tmp/saeka-lock.json")
+        self._load()
+
+    def _load(self):
+        """The panel can restart while Xray keeps running: remember who owns which login."""
+        try:
+            with open(self.file, "r", encoding="utf-8") as fh:
+                for n, s in json.load(fh).items():
+                    if isinstance(s, dict) and "owner" in s:
+                        self.st[n] = {"owner": s.get("owner"), "since": s.get("since", 0), "last": s.get("last", 0),
+                                      "seen": s.get("seen", {}), "blocked": s.get("blocked", {}), "rejected": s.get("rejected", 0)}
+        except Exception:
+            pass
+
+    def _save(self):
+        try:
+            write_private(self.file, json.dumps(self.st))
+        except Exception:
+            pass
+
+    @property
+    def enabled(self):
+        return LOCK_ON and ENGINE in XRAY_ENGINES and self.api.present()
+
+    @staticmethod
+    def ip_ok(ip):
+        return is_public_ip(ip) or os.environ.get("PANEL_LOCK_PRIVATE") == "1"
+
+    def _s(self, name):
+        return self.st.setdefault(name, {"owner": None, "since": 0, "last": 0, "seen": {}, "blocked": {}, "rejected": 0})
+
+    def tick(self, now=None):
+        """One pass. Returns the list of (action, login, ip) it took (used by the tests)."""
+        now = now or time.time()
+        acts = []
+        if not self.enabled:
+            return acts
+        names = set(self.accounts.users)
+        try:
+            online = self.api.online()
+            self.ok, self.err = True, ""
+        except Exception as e:
+            self.ok, self.err = False, str(e)[:120]
+            return acts
+        with self.lock:
+            for gone in [n for n in self.st if n not in names]:          # login deleted: drop its rules
+                for ip in list(self.st[gone]["blocked"]):
+                    self._unblock(gone, ip, acts)
+                del self.st[gone]
+            for name in names:
+                s = self._s(name)
+                ips = {ip: ts for ip, ts in online.get(name + XRAY_TAG, {}).items() if self.ip_ok(ip) and now - ts < 180}
+                if ips:
+                    self.seen_ip = True
+                for ip in ips:
+                    s["seen"].setdefault(ip, now)
+                if s["owner"] and s["owner"] in ips:
+                    s["last"] = now
+                if s["owner"] and now - s["last"] > LOCK_GRACE:           # owner gone: release the lock
+                    acts.append(("release", name, s["owner"]))
+                    for ip in list(s["blocked"]):
+                        self._unblock(name, ip, acts)
+                    s["owner"], s["seen"] = None, {ip: now for ip in ips}
+                if not s["owner"] and ips:
+                    s["owner"] = min(ips, key=lambda i: s["seen"].get(i, now))
+                    s["since"], s["last"] = now, now
+                    acts.append(("owner", name, s["owner"]))
+                for ip in ips:
+                    if ip != s["owner"] and ip not in s["blocked"]:
+                        try:
+                            self.api.block(self._tag(name, ip), name + XRAY_TAG, ip)
+                            s["blocked"][ip] = now
+                            s["rejected"] += 1
+                            acts.append(("block", name, ip))
+                        except Exception as e:
+                            self.err = "block failed: %s" % str(e)[:100]
+            if now - self.rule_sync > 20:                                  # Xray restarted? put the rules back
+                self.rule_sync = now
+                try:
+                    have = self.api.rules()
+                    want = {self._tag(n, ip): (n, ip) for n, s in self.st.items() for ip in s["blocked"]}
+                    for tag, (n, ip) in want.items():
+                        if tag not in have:
+                            self.api.block(tag, n + XRAY_TAG, ip)
+                            acts.append(("restore", n, ip))
+                    for tag in have:                                       # rules nobody owns any more (panel restarted)
+                        if tag.startswith("sp-lock-") and tag not in want:
+                            self.api.unblock(tag)
+                            acts.append(("orphan", tag, ""))
+                except Exception:
+                    pass
+            if acts:
+                self._save()
+        return acts
+
+    @staticmethod
+    def _tag(name, ip):
+        return "sp-lock-%s-%s" % (name, ip)
+
+    def _unblock(self, name, ip, acts):
+        try:
+            self.api.unblock(self._tag(name, ip))
+        except Exception:
+            pass
+        self.st[name]["blocked"].pop(ip, None)
+        acts.append(("unblock", name, ip))
+
+    def forget(self, name):
+        with self.lock:
+            s = self.st.pop(name, None)
+        for ip in (s or {}).get("blocked", {}):
+            try:
+                self.api.unblock(self._tag(name, ip))
+            except Exception:
+                pass
+
+    def info(self, name):
+        with self.lock:
+            s = self.st.get(name)
+        if not self.enabled or not s or not s["owner"]:
+            return {"state": "idle", "rejected": (s or {}).get("rejected", 0)}
+        return {"state": "guarded" if s["blocked"] else "active", "ip": mask_ip(s["owner"]), "since": int(s["since"]),
+                "blocked": [mask_ip(i) for i in s["blocked"]], "rejected": s["rejected"]}
+
+    def status(self):
+        return {"on": self.enabled, "api": bool(self.ok), "seen_ip": self.seen_ip, "grace": LOCK_GRACE, "error": self.err}
+
+
 def write_private(path, text, mode=0o600):
     tmp = "%s.%d.%s.tmp" % (path, os.getpid(), secrets.token_hex(3))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
@@ -1621,6 +1895,7 @@ def write_private(path, text, mode=0o600):
 
 
 ACCOUNTS = Accounts(STORE)
+ENFORCER = Enforcer(ACCOUNTS, XRAYAPI)
 
 
 def make_session():
@@ -1955,6 +2230,15 @@ def auto_discover():
         time.sleep(BEACON_EVERY)
 
 
+def lock_loop():
+    while True:
+        try:
+            ENFORCER.tick()
+        except Exception as e:
+            log("lock:", e)
+        time.sleep(2 if ENFORCER.enabled else 30)
+
+
 def accounts_loop():
     while True:
         if ACCOUNTS.enabled:
@@ -2007,6 +2291,7 @@ def main():
     threading.Thread(target=registry_loop, daemon=True).start()
     threading.Thread(target=auto_discover, daemon=True).start()
     threading.Thread(target=accounts_loop, daemon=True).start()
+    threading.Thread(target=lock_loop, daemon=True).start()
     log("listening on %s:%d  engine=%s  store=%s  index=%d bytes" % (
         BIND, PORT, ENGINE, STORE.mode, len(INDEX_RAW)))
     srv.serve_forever(poll_interval=0.5)

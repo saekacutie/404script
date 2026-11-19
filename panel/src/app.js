@@ -393,163 +393,186 @@ function showQr(uri, title) {
 function loadSel() { try { return localStorage.getItem('sp_login') || ''; } catch (e) { return ''; } }
 function saveSel(v) { try { v ? localStorage.setItem('sp_login', v) : localStorage.removeItem('sp_login'); } catch (e) { /* private mode */ } }
 S.acct = { enabled: false, users: [] }; S.acctSel = loadSel(); S.epsRaw = []; S.sshRaw = [];
+function curUser() { return S.acct.enabled ? (S.acct.users || []).find(x => x.user === S.acctSel) || null : null; }
 function applyCred() {                      /* the selected login replaces the deploy-time credentials everywhere */
-  let u = S.acctSel && S.acct.users.find(x => x.user === S.acctSel);
-  if (S.acctSel && !u && S.acct.enabled) { S.acctSel = ''; saveSel(''); }
-  u = S.acctSel && S.acct.users.find(x => x.user === S.acctSel);
+  const users = S.acct.users || [];
+  if (S.acct.enabled && users.length && !users.some(x => x.user === S.acctSel)) { S.acctSel = users[0].user; saveSel(S.acctSel); }
+  if (S.acct.enabled && !users.length && S.acctSel) { S.acctSel = ''; saveSel(''); }
+  const u = curUser();
   S.eps = (S.epsRaw || []).map(e => {
     if (!u || !e.cred) return e;
     const c = Object.assign({}, e.cred);
     if (e.family === 'vless' || e.family === 'vmess') c.id = u.uuid; else c.password = u.password;
     return Object.assign({}, e, { cred: c });
   });
-  const tunnel = S.eps.some(e => e.family === 'ssh' || e.family === 'ovpn');   /* Xray-only: no SSH/OpenVPN login anywhere */
+  const tunnel = S.eps.some(e => e.family === 'ssh' || e.family === 'ovpn');
   S.ssh = !tunnel ? [] : u ? [{ user: u.user, password: u.password }] : (S.sshRaw || []);
 }
-let delArm = '';
-function acctFeat() {                      /* what this deployment runs: decides which rows a login shows */
-  const f = (S.acct && S.acct.features) || {};
-  return { xray: f.xray !== undefined ? f.xray : S.epsRaw.some(e => e.cred), ssh: f.ssh !== undefined ? f.ssh : S.epsRaw.some(e => e.family === 'ssh'),
-           ovpn: f.ovpn !== undefined ? f.ovpn : S.epsRaw.some(e => e.family === 'ovpn'), vm: f.ovpn_vm || '' };
-}
-function renderAcct() {
-  const box = $('#acct'), a = S.acct, F = acctFeat();
-  box.hidden = !a.enabled;
-  if (!a.enabled) return;
-  $('#acctNote').innerHTML = (a.error ? '<br><span style="color:var(--verm)">' + esc(a.error) + '</span>' : '');
-  const list = a.users || [];
-  const head = '<div class="acct-empty">' + (list.length ? '' : 'No logins yet.') + '</div>';
-  const kv = (k, v, i) => '<button class="btn" type="button" data-cp="' + i + '" title="Copy ' + esc(k) + '"><i>' + esc(k) + '</i><span>' + esc(v) + '</span></button>';
-  const rows = list.map((u, i) => '<div class="acct-row' + (u.user === S.acctSel ? ' sel' : '') + '" data-u="' + esc(u.user) + '">' +
-    '<div class="acct-who"><b>' + esc(u.user) + '</b><small>' + (u.user === S.acctSel ? 'in use' : ago(Date.now() / 1000 - u.ts) + ' ago') + '</small></div>' +
-    '<div class="acct-kv">' + (F.xray ? kv('uuid', u.uuid, i + ':uuid') : '') + kv('password', u.password, i + ':pw') + (F.ssh ? kv('ssh', u.user + ':' + u.password, i + ':ssh') : '') +
-      (F.ovpn ? kv('openvpn', u.user + ':' + u.password, i + ':ovpn') : '') + '</div>' +
-    '<div class="acct-act"><button class="btn' + (u.user === S.acctSel ? '' : ' pri') + '" type="button" data-use="' + esc(u.user) + '">' + (u.user === S.acctSel ? 'Use default' : 'Use') + '</button>' +
-    '<button class="btn" type="button" data-del="' + esc(u.user) + '">' + (delArm === u.user ? 'Sure?' : 'Delete') + '</button></div>' +
-    (F.ovpn ? '<div class="acct-vm">OpenVPN: <b>' + esc(location.host) + '</b> (Cloud Run)' + (F.vm ? ' + <b>' + esc(F.vm) + '</b> (VM IP)' : '') + ' &middot; <a href="/cert" target="_blank" rel="noopener">profile (/cert)</a></div>' : '') + '</div>').join('');
-  const html = (list.length ? '' : head) + rows;
-  if ($('#acctList').dataset.sig === html + '|' + S.acctSel + delArm) return;
-  $('#acctList').dataset.sig = html + '|' + S.acctSel + delArm;
-  $('#acctList').innerHTML = html;
-  $$('[data-cp]', $('#acctList')).forEach(b => b.onclick = () => {
-    const [i, k] = b.dataset.cp.split(':'), u = list[+i];
-    copyWith(b, k === 'uuid' ? u.uuid : k === 'pw' ? u.password : u.user + ':' + u.password, k === 'uuid' ? 'UUID' : k === 'pw' ? 'password' : k === 'ovpn' ? 'OpenVPN login' : 'SSH login');
-  });
-  $$('[data-use]', $('#acctList')).forEach(b => b.onclick = () => {
-    S.acctSel = S.acctSel === b.dataset.use ? '' : b.dataset.use; saveSel(S.acctSel);
-    refreshCreds(); toast(S.acctSel ? 'Links now use ' + S.acctSel : 'Links use the default credentials');
-  });
-  $$('[data-del]', $('#acctList')).forEach(b => b.onclick = async () => {
-    if (delArm !== b.dataset.del) { delArm = b.dataset.del; renderAcct(); setTimeout(() => { if (delArm === b.dataset.del) { delArm = ''; renderAcct(); } }, 3000); return; }
-    delArm = ''; b.disabled = true;
-    const r = await api('/api/accounts/delete', { user: b.dataset.del }, 20000);
-    if (r.ok && r.data) { S.acct = r.data; if (S.acctSel === b.dataset.del) { S.acctSel = ''; saveSel(''); } refreshCreds(); toast('Login deleted'); }
-    else { toast((r.data && r.data.error) || 'Could not delete', true); renderAcct(); }
-  });
-}
-function refreshCreds() { applyCred(); S.sig = ''; renderCreds(); renderTickets(); renderBoard(); renderAcct(); }
-$('#acctNew').addEventListener('click', async ev => {
-  const b = ev.currentTarget, html = b.innerHTML; b.disabled = true; b.innerHTML = SPIN + ' Creating';
-  try {
-    const r = await api('/api/accounts/create', { count: 1 }, 30000);
-    if (r.ok && r.data && r.data.created && r.data.created[0]) {
-      S.acct = r.data; S.acctSel = r.data.created[0].user; saveSel(S.acctSel); refreshCreds();
-      toast('Login ' + S.acctSel + ' created - links now use it');
-    } else toast((r.data && r.data.error) || 'Could not create a login (HTTP ' + r.status + ')', true);
-  } catch (e) { toast('Could not reach the panel. Check your connection.', true); }
-  b.innerHTML = html; b.disabled = false;
-});
 
 /* ------------------------------------------------------------------ access section */
 function setLocked(locked) {
   $('#unlocked').hidden = locked;
   $('#lockedView').hidden = !locked;
   $('#accessBody').classList.toggle('lock', locked);
-  $('#boardSec').hidden = locked;
-  $('#copyAll').hidden = locked;
+  $('#boardSec').hidden = locked || !S.eps.some(e => e.cred && !WSONLY[e.family]);
+  $('#serversSec').hidden = locked;
   $('#btnLock').textContent = locked ? 'Unlock' : 'Lock';
   $$('.lk').forEach(e => e.hidden = false);
 }
-function renderCreds() {
-  const uniq = {};
-  S.eps.forEach(e => {
-    if (!e.cred) return;
-    const k = e.family === 'vless' || e.family === 'vmess' ? 'id:' + e.family : 'pw:' + e.family;
-    if (!uniq[k]) uniq[k] = e;
-  });
-  const items = [];
-  const vl = uniq['id:vless'], vm = uniq['id:vmess'], tr = uniq['pw:trojan'], ss = uniq['pw:ss'];
-  if (vl) items.push(['VLESS id', vl.cred.id, '']);
-  if (vm) items.push(['VMess id', vm.cred.id, '']);
-  if (tr) items.push(['Trojan password', tr.cred.password, '']);
-  if (ss) items.push(['Shadowsocks password', ss.cred.password, ss.cred.method]);
-  const hasSsh = S.eps.some(e => e.family === 'ssh'), hasOvpn = S.eps.some(e => e.family === 'ovpn');
-  (S.ssh || []).forEach(u => items.push([(hasSsh ? 'SSH' : 'OpenVPN') + ' \u00B7 ' + u.user, u.password || '(empty)',
-    '']));
-  const html = items.map((it, i) => '<div class="cred"><h3>' + esc(it[0]) + '</h3><div class="v"><code title="' + esc(it[1]) + '">' + esc(it[1]) + '</code><button class="btn ico" type="button" data-cp="' + i + '" aria-label="Copy ' + esc(it[0]) + '"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="1"/><path d="M5 15V5a1 1 0 011-1h10"/></svg></button></div>' + (it[2] ? '<small>' + esc(it[2]) + '</small>' : '') + '</div>').join('');
-  const box = $('#creds');
-  if (box.dataset.sig !== html) { box.dataset.sig = html; box.innerHTML = html || '<div class="cred"><h3>No inbounds found</h3><small>The Xray config could not be read.</small></div>'; }
-  $$('[data-cp]', box).forEach(b => b.onclick = () => copyWith(b, items[+b.dataset.cp][1], items[+b.dataset.cp][0]));
+
+/* ------------------------------------------------------------------ Connect: Protocol -> Transport -> Generate -> Credentials */
+const W = { step: 1, fam: ls.get('sp_w_fam') || '', vr: ls.get('sp_w_vr') || '', force: false, test: null, runId: 0 };
+const FAM_ORDER = ['vless', 'vmess', 'trojan', 'ss', 'ssh', 'ovpn', 'tcp'], VAR_ORDER = ['ws', 'hu', 'xh', 'grpc', 'h2'];
+const sleep = ms => new Promise(r => setTimeout(r, reduce ? 0 : ms));
+function wizFams() { return FAM_ORDER.filter(f => S.eps.some(e => e.family === f)); }
+function wizVars(f) { return VAR_ORDER.filter(v => S.eps.some(e => e.family === f && e.variant === v)); }
+function wizEp() { return S.eps.find(e => e.family === W.fam && e.variant === W.vr) || null; }
+function wizValid() {                        /* only what is deployed: drop a remembered choice that no longer exists */
+  if (!wizFams().includes(W.fam)) { W.fam = ''; W.vr = ''; }
+  if (W.fam && !wizVars(W.fam).includes(W.vr)) W.vr = '';
+  if (W.step > 1 && !W.fam) W.step = 1;
+  if (W.step > 2 && !W.vr) W.step = 2;
 }
-function renderLiveLine() {
-  const c = S.cfg; if (!c) return;
-  const t = c.mtime ? ago(Date.now() / 1000 - c.mtime) : 'unknown';
-  $('#liveLine').innerHTML = (c.standalone ? '<span>engine <b>' + esc(((S.server && S.server.engine) || 'standalone')) + '</b></span>' : '<span>config <b>' + esc(c.path.split('/').pop()) + '</b> modified ' + t + '</span>') + '<span><b>' + c.count + '</b> inbounds</span><span><b>' + c.up + '</b> listening</span>' +
-    (c.error ? '<span style="color:var(--verm)">' + esc(c.error) + '</span>' : '');
+const STEPS = ['Protocol', 'Transport', 'Generate', 'Credentials'];
+function wizSteps() {
+  const names = [FAM[W.fam] && W.step > 1 ? FAM[W.fam] : STEPS[0], VAR[W.vr] && W.step > 2 ? VAR[W.vr] : STEPS[1], STEPS[2], STEPS[3]];
+  $('#wizSteps').innerHTML = names.map((n, i) => '<li class="' + (W.step === i + 1 ? 'on' : W.step > i + 1 ? 'done' : '') + '"' + (W.step > i + 1 && i < 2 ? ' data-go="' + (i + 1) + '" tabindex="0" role="button"' : '') + '><i>' + (W.step > i + 1 ? '&#10003;' : i + 1) + '</i><span>' + esc(n) + '</span></li>').join('');
+  $('#wizFill').style.width = ((W.step - 1) / 3 * 100) + '%';
+  $$('[data-go]', $('#wizSteps')).forEach(li => { const go = () => { W.step = +li.dataset.go; if (W.step === 1) W.vr = ''; wizRender(); }; li.onclick = go; li.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } }; });
 }
-function chips(el, items, cur, onPick) {
-  el.innerHTML = items.map(i => '<button type="button" class="chip" aria-pressed="' + (i[0] === cur) + '" data-k="' + i[0] + '">' + esc(i[1]) + '</button>').join('');
-  $$('.chip', el).forEach(b => b.onclick = () => onPick(b.dataset.k));
-}
-function renderFilters() {
-  const fams = ['vless', 'vmess', 'trojan', 'ss', 'ssh', 'ovpn', 'tcp'].filter(f => S.eps.some(e => e.family === f));
-  const vars = ['ws', 'hu', 'xh', 'grpc', 'h2'].filter(v => S.eps.some(e => e.variant === v));
-  chips($('#fFam'), [['all', 'All']].concat(fams.map(f => [f, FAM[f]])), S.fam, k => { S.fam = k; S.sig = ''; renderTickets(); renderFilters(); });
-  chips($('#fVar'), [['all', 'All']].concat(vars.map(v => [v, VAR[v]])), S.vr, k => { S.vr = k; S.sig = ''; renderTickets(); renderFilters(); });
-}
-function shown() {
-  return S.eps.filter(e => (S.fam === 'all' || e.family === S.fam) && (S.vr === 'all' || e.variant === S.vr || (WSONLY[e.family] && S.vr === 'ws')));
-}
-function statusLine(e) {
-  const t = S.edge[e.tag];
-  const up = e.up ? 'up' : 'down';
-  let h = '<span class="dot"></span><span>inbound ' + up + (e.up && e.probe_ms != null ? ' <em>' + e.probe_ms + ' ms</em>' : '') + '</span>';
-  if (t) h += t.busy ? '<span>&middot; ' + SPIN + '</span>' : t.ok ? '<span>&middot; edge <em>' + t.ms + ' ms</em></span>' : '<span style="color:var(--verm)">&middot; edge failed</span>';
-  return h;
-}
-function renderTickets() {
-  const list = shown(), o = S.opts;
-  const sig = JSON.stringify([list.map(e => e.tag), o, S.eps.length, S.server && S.server.region, S.acctSel]);
-  const box = $('#tix');
-  if (sig !== S.sig) {
-    S.sig = sig;
-    if (!list.length) { box.innerHTML = '<p class="note">Nothing matches this filter.</p>'; return; }
-    box.innerHTML = list.map((e, i) => {
-      const uri = uriFor(e, o), ok = e.supported !== false;
-      const route = WSONLY[e.family] ? e.path : e.network === 'grpc' ? 'service: ' + e.service : e.path;
-      return '<article class="tk' + (ok ? '' : ' off') + '" data-f="' + e.family + '" data-tag="' + esc(e.tag) + '" style="animation:tkin .6s var(--ease) backwards;animation-delay:' + Math.min(i, 12) * 45 + 'ms">' +
-        '<div class="tk-main"><div class="tk-h"><b>' + esc(FAM[e.family] || e.family) + '</b><span>' + esc(VAR[e.variant] || e.variant) + '</span></div>' +
-        '<p class="tk-p" title="' + esc(route) + '">' + esc(route) + '</p><p class="tk-u">' + esc(uri) + '</p>' +
-        '<div class="tk-s ' + (e.up ? 'up' : 'down') + '" data-st>' + statusLine(e) + '</div>' +
-        (e.note ? '<p class="tk-note">' + esc(e.note) + '</p>' : '') + '</div>' +
-        '<div class="tk-stub"><button class="btn pri" type="button" data-copy ' + (ok ? '' : 'disabled') + '>' + IC.copy + 'Copy</button>' +
-        (WSONLY[e.family] ? '' : '<button class="btn" type="button" data-qr ' + (ok ? '' : 'disabled') + '>' + IC.qr + 'QR</button>') +
-        '<button class="btn" type="button" data-info ' + (ok ? '' : 'disabled') + '>' + IC.info + 'Info</button></div></article>';
-    }).join('');
-    $$('.tk', box).forEach(el => {
-      const e = S.eps.find(x => x.tag === el.dataset.tag), uri = uriFor(e, o), what = (FAM[e.family] || '') + ' ' + (VAR[e.variant] || '') + ' link';
-      const c = $('[data-copy]', el), q = $('[data-qr]', el), inf = $('[data-info]', el);
-      if (c) c.onclick = () => copyWith(c, uri, what);
-      if (inf) inf.onclick = () => copyWith(inf, infoFor(e, o), (FAM[e.family] || '') + ' connection details');
-      if (q) q.onclick = () => showQr(uri, (FAM[e.family] || '') + ' \u00B7 ' + (VAR[e.variant] || ''));
+function wizRender() {
+  wizValid(); wizSteps();
+  const pane = $('#wizPane'), key = W.step + '|' + W.fam + '|' + W.vr;
+  if (W.step === 1) {
+    const fams = wizFams();
+    pane.innerHTML = !fams.length ? '<p class="note">No tunnel service found on this deployment.</p>' :
+      '<div class="picks">' + fams.map((f, i) => '<button class="pick" type="button" data-f="' + f + '" style="--i:' + i + '"><b>' + esc(FAM[f]) + '</b><small>' + wizVars(f).map(v => VAR[v]).join(' · ') + '</small></button>').join('') + '</div>';
+    $$('.pick', pane).forEach(b => b.onclick = () => {
+      W.fam = b.dataset.f; ls.set('sp_w_fam', W.fam); const v = wizVars(W.fam);
+      if (v.length === 1) { W.vr = v[0]; ls.set('sp_w_vr', W.vr); wizBuild(); } else { W.vr = ''; W.step = 2; wizRender(); }
     });
-  } else {
-    list.forEach(e => {
-      const el = $('.tk[data-tag="' + e.tag + '"] [data-st]', box);
-      if (el) { el.className = 'tk-s ' + (e.up ? 'up' : 'down'); el.innerHTML = statusLine(e); }
-    });
+  } else if (W.step === 2) {
+    pane.innerHTML = '<div class="picks">' + wizVars(W.fam).map((v, i) => {
+      const e = S.eps.find(x => x.family === W.fam && x.variant === v), off = e.supported === false;
+      return '<button class="pick' + (off ? ' off' : '') + '" type="button" data-v="' + v + '" style="--i:' + i + '"' + (off ? ' disabled' : '') + '><b>' + esc(VAR[v]) + '</b><small>' + esc(off ? 'not on this engine' : e.network === 'grpc' ? e.service : e.path) + '</small></button>';
+    }).join('') + '</div>';
+    $$('.pick', pane).forEach(b => b.onclick = () => { W.vr = b.dataset.v; ls.set('sp_w_vr', W.vr); wizBuild(); });
+  } else if (W.step === 4) {
+    wizResult();
+  }
+  pane.dataset.k = key;
+}
+const LOAD_STEPS = ['Generating random credentials', 'Applying to the server', 'Testing the route'];
+function wizLoader() {
+  $('#wizPane').innerHTML = '<div class="loader" role="status" aria-live="polite"><div class="ring" aria-hidden="true"><svg viewBox="0 0 64 64"><circle class="r0" cx="32" cy="32" r="28"/><circle class="r1" cx="32" cy="32" r="28"/></svg></div>' +
+    '<ol>' + LOAD_STEPS.map(t => '<li data-st="wait"><i></i><span>' + esc(t) + '</span></li>').join('') + '</ol><div class="bar-run"><i id="loadFill"></i></div></div>';
+}
+function wizMark(i, st) {
+  const li = $$('#wizPane .loader li')[i]; if (li) li.dataset.st = st;
+  const f = $('#loadFill'); if (f) f.style.width = Math.round(((i + (st === 'done' || st === 'warn' ? 1 : .35)) / LOAD_STEPS.length) * 100) + '%';
+}
+async function wizTest(ep) {
+  if (!ep) return { ok: false, info: 'no route' };
+  if (ep.variant === 'ws' || WSONLY[ep.family]) { const h = S.opts ? eff(S.opts).host : location.hostname; return wsProbe(ep.path, 7000, h === location.hostname ? location.host : h); }
+  return { ok: !!ep.up, ms: ep.probe_ms, info: ep.up ? 'listening' : 'inbound down' };
+}
+async function wizBuild() {
+  const id = ++W.runId; W.step = 3; wizSteps(); wizLoader();
+  const alive = () => id === W.runId;
+  let err = '';
+  wizMark(0, 'on');
+  const t0 = Date.now();
+  if (S.acct.enabled && (W.force || !(S.acct.users || []).length)) {
+    try {
+      const r = await api('/api/accounts/create', { count: 1 }, 30000);
+      if (r.ok && r.data && r.data.created && r.data.created[0]) { S.acct = r.data; S.acctSel = r.data.created[0].user; saveSel(S.acctSel); }
+      else err = (r.data && r.data.error) || 'Could not create a login (HTTP ' + r.status + ')';
+    } catch (e) { err = 'Could not reach the panel. Check your connection.'; }
+  }
+  W.force = false;
+  await sleep(Math.max(0, 650 - (Date.now() - t0))); if (!alive()) return;
+  if (err) { wizMark(0, 'warn'); toast(err, true); W.step = 1; wizRender(); return; }
+  wizMark(0, 'done'); wizMark(1, 'on');
+  const t1 = Date.now(); applyCred(); await loadDetail(true);
+  await sleep(Math.max(0, 600 - (Date.now() - t1))); if (!alive()) return;
+  wizMark(1, 'done'); wizMark(2, 'on');
+  const t2 = Date.now(); W.test = await wizTest(wizEp());
+  await sleep(Math.max(0, 600 - (Date.now() - t2))); if (!alive()) return;
+  wizMark(2, W.test.ok ? 'done' : 'warn');
+  await sleep(450); if (!alive()) return;
+  W.step = 4; wizRender();
+}
+function wizAfterDetail(first) {
+  wizValid();
+  if (first && W.fam && W.vr && wizEp() && (!S.acct.enabled || curUser())) {       /* returning: straight to the credentials */
+    W.step = 4; W.test = null; W.k4 = ''; wizRender();
+    wizTest(wizEp()).then(t => { W.test = t; if (W.step === 4) { W.k4 = ''; wizResult(); } });
+    return;
+  }
+  if (W.step === 1 || W.step === 2) wizRender();
+  else if (W.step === 4) {
+    const k = [W.fam, W.vr, S.acctSel, (S.acct.users || []).map(u => u.user).join(',')].join('|');
+    if (W.k4 !== k) { W.k4 = k; wizResult(); } else wizLive();
   }
 }
+function liveHTML(u) {
+  const l = (u && u.live) || { state: 'idle' };
+  if (l.state === 'guarded') return '<span class="pill warn"><span class="dot"></span>Connected &middot; ' + esc(l.ip) + ' &middot; ' + l.blocked.length + ' other device' + (l.blocked.length === 1 ? '' : 's') + ' blocked</span>';
+  if (l.state === 'active') return '<span class="pill up"><span class="dot"></span>Connected &middot; ' + esc(l.ip) + '</span>';
+  return '<span class="pill na"><span class="dot"></span>Idle</span>';
+}
+function wizLive() {                         /* cheap refresh of the live state + chips; runs with every poll */
+  if (W.step !== 4) return;
+  const u = curUser(), el = $('#resLive'); if (el && u) el.innerHTML = liveHTML(u);
+  $$('#resChips [data-u]').forEach(b => { const x = (S.acct.users || []).find(y => y.user === b.dataset.u); if (x) b.dataset.st = (x.live && x.live.state) || 'idle'; });
+}
+let revokeArm = '';
+function wizResult() {
+  const ep = wizEp(), pane = $('#wizPane');
+  if (!ep) { W.step = 1; wizRender(); return; }
+  const o = S.opts, e = eff(o), u = curUser(), users = S.acct.users || [];
+  const kv = (k, v, i) => '<div class="kvr"><span>' + esc(k) + '</span><code title="' + esc(v) + '">' + esc(v) + '</code><button class="btn ico sm" type="button" data-kv="' + i + '" aria-label="Copy ' + esc(k) + '">' + IC.copy + '</button></div>';
+  const rows = [];
+  if (u && !(ep.family === 'ssh' || ep.family === 'ovpn' || ep.family === 'tcp')) rows.push(['Login', u.user]);
+  if (ep.family === 'vless' || ep.family === 'vmess') rows.push(['UUID', ep.cred.id]);
+  else if (ep.family === 'trojan' || ep.family === 'ss') { rows.push(['Password', ep.cred.password]); if (ep.family === 'ss') rows.push(['Method', ep.cred.method]); }
+  else if (S.ssh[0]) rows.push(['Username', S.ssh[0].user], ['Password', S.ssh[0].password]);
+  rows.push([ep.network === 'grpc' ? 'Service' : 'Path', ep.network === 'grpc' ? ep.service : ep.path], ['Address', e.addr + ':' + e.port], ['SNI', e.sni], ['Host', e.host]);
+  const uri = ep.family === 'ssh' && S.ssh[0] ? 'ssh://' + encodeURIComponent(S.ssh[0].user) + ':' + encodeURIComponent(S.ssh[0].password) + '@' + e.addr + ':' + e.port + '#saeka-ssh' : uriFor(ep, o);
+  const isX = !WSONLY[ep.family], t = W.test;
+  const chips = users.map(x => '<button class="chipu' + (x.user === S.acctSel ? ' on' : '') + '" type="button" data-u="' + esc(x.user) + '" data-st="' + esc((x.live && x.live.state) || 'idle') + '"><i></i>' + esc(x.user) + '</button>').join('');
+  const lock = S.acct.lock && S.acct.lock.on && isX;
+  pane.innerHTML = '<div class="result" style="--c:var(--f-' + (ep.family === 'ssh' ? 'ssh' : ep.family) + ',var(--amber))">' +
+    '<div class="res-h"><div><h3>' + esc(FAM[ep.family]) + ' <em>' + esc(VAR[ep.variant]) + '</em></h3>' +
+    (t ? '<span class="pill ' + (t.ok ? 'up' : 'down') + '"><span class="dot"></span>' + (t.ok ? 'route answers' + (t.ms ? ' &middot; ' + t.ms + ' ms' : '') : esc(t.info || 'route not answering')) + '</span>' : '') + '</div>' +
+    (u && isX ? '<div id="resLive">' + liveHTML(u) + '</div>' : '') + '</div>' +
+    '<div class="res-grid"><div class="res-rows">' + rows.map((r, i) => kv(r[0], r[1], i)).join('') + '</div>' +
+    '<div class="res-link"><label>' + (WSONLY[ep.family] && ep.family !== 'ssh' ? 'URL' : 'Link') + '</label><div class="uri" id="resUri">' + esc(uri) + '</div>' +
+    '<div class="res-act"><button class="btn pri" type="button" id="resCopy">' + IC.copy + 'Copy link</button>' +
+    (isX ? '<button class="btn" type="button" id="resQr">' + IC.qr + 'QR</button>' : '') +
+    '<button class="btn" type="button" id="resInfo">' + IC.info + 'Details</button>' +
+    (ep.family === 'ssh' ? '<button class="btn" type="button" id="resPay">' + IC.copy + 'Payload</button>' : '') +
+    (ep.family === 'ovpn' ? '<a class="btn" href="/cert" target="_blank" rel="noopener">' + IC.dl + 'Profile</a>' : '') + '</div></div></div>' +
+    (S.acct.enabled ? '<div class="res-users"><div class="chipus" id="resChips">' + chips + '<button class="chipu add" type="button" id="resNew" aria-label="New credential">+ New</button></div>' +
+      (u ? '<button class="btn sm" type="button" id="resRevoke">' + (revokeArm === u.user ? 'Sure?' : 'Revoke') + '</button>' : '') + '</div>' : '') +
+    (lock ? '<p class="lockline">One device per login: the first device to connect keeps it, any other device using it is cut off.</p>' : '') + '</div>';
+  $$('[data-kv]', pane).forEach(b => b.onclick = () => copyWith(b, rows[+b.dataset.kv][1], rows[+b.dataset.kv][0]));
+  $('#resCopy').onclick = ev => copyWith(ev.currentTarget, uri, 'link');
+  const q = $('#resQr'); if (q) q.onclick = () => showQr(uri, FAM[ep.family] + ' \u00B7 ' + VAR[ep.variant]);
+  $('#resInfo').onclick = ev => copyWith(ev.currentTarget, infoFor(ep, o), 'details');
+  const pay = $('#resPay'); if (pay) pay.onclick = ev => copyWith(ev.currentTarget, 'GET ' + ep.path + ' HTTP/1.1[crlf]Host: ' + e.host + '[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]', 'payload');
+  $$('#resChips [data-u]', pane).forEach(b => b.onclick = () => { S.acctSel = b.dataset.u; saveSel(S.acctSel); revokeArm = ''; applyCred(); wizRender(); });
+  const nw = $('#resNew'); if (nw) nw.onclick = () => { if ((S.acct.users || []).length >= (S.acct.max || 99)) return toast('Login limit reached (' + S.acct.max + ')', true); W.force = true; wizBuild(); };
+  const rv = $('#resRevoke'); if (rv) rv.onclick = async () => {
+    const name = S.acctSel;
+    if (revokeArm !== name) { revokeArm = name; wizRender(); setTimeout(() => { if (revokeArm === name) { revokeArm = ''; if (W.step === 4) wizRender(); } }, 3000); return; }
+    revokeArm = ''; rv.disabled = true; rv.innerHTML = SPIN;
+    const r = await api('/api/accounts/delete', { user: name }, 20000);
+    if (r.ok && r.data) { S.acct = r.data; S.acctSel = ''; saveSel(''); applyCred(); toast('Login revoked'); if ((S.acct.users || []).length) wizRender(); else { W.step = 1; wizRender(); } }
+    else { toast((r.data && r.data.error) || 'Could not revoke', true); wizRender(); }
+  };
+}
+
 function renderBoard() {
   const body = $('#rows');
   if (!body.children.length || body.children.length !== S.eps.length) {
@@ -571,13 +594,13 @@ function renderBoard() {
 }
 
 /* ------------------------------------------------------------------ edge test */
-function wsProbe(path, timeout) {
+function wsProbe(path, timeout, host) {
   return new Promise(res => {
     const t0 = performance.now(); let done = false, ws;
     const fin = (ok, info) => { if (done) return; done = true; clearTimeout(tm); try { ws && ws.close(); } catch (e) { /* noop */ } res({ ok, ms: ok ? Math.round(performance.now() - t0) : null, info }); };
     const tm = setTimeout(() => fin(false, 'timeout'), timeout || 7000);
     try {
-      ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path);
+      ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + (host || location.host) + path);
       ws.onopen = () => fin(true); ws.onerror = () => fin(false, 'refused'); ws.onclose = () => fin(false, 'closed');
     } catch (e) { fin(false, 'blocked'); }
   });
@@ -588,12 +611,12 @@ async function testEdge() {
   const btn = $('#testAll'); btn.disabled = true; btn.innerHTML = SPIN + ' Testing';
   const list = S.eps.filter(e => e.variant === 'ws' && e.supported !== false);
   list.forEach(e => S.edge[e.tag] = { busy: true });
-  renderBoard(); renderTickets();
+  renderBoard();
   let i = 0;
   await Promise.all(Array.from({ length: 4 }, async () => {
     while (i < list.length) {
       const e = list[i++]; S.edge[e.tag] = await wsProbe(e.path);
-      renderBoard(); renderTickets();
+      renderBoard();
     }
   }));
   const okN = list.filter(e => S.edge[e.tag].ok).length;
@@ -614,19 +637,19 @@ function onPublic(d) {
   renderStats(d.stats);
   if (S.authed && Date.now() - S.detailAt > 5500) loadDetail();
 }
-async function loadDetail() {
+async function loadDetail(force) {
   S.detailAt = Date.now();
   try {
     const r = await api('/api/server');
     if (r.status === 401) { S.authed = false; setLocked(true); renderFeed(); return; }
     if (!r.ok || !r.data) throw new Error('detail ' + r.status);
-    const d = r.data, first = !S.epsRaw.length;
+    const d = r.data, first = !S.epsRaw.length && !force;
     S.epsRaw = d.endpoints || []; S.cfg = d.config; S.sshRaw = d.ssh_users || []; S.acct = d.accounts || { enabled: false, users: [] };
     applyCred();
     S.server = d.server; S.authed = true;
     if (S.opts) setCdn(d.server && d.server.cdn);
     if (!S.opts) { S.opts = loadOpts(); setCdn(d.server && d.server.cdn); syncInputs(); }
-    setLocked(false); renderServer(S.server); renderCreds(); renderLiveLine(); renderFilters(); renderTickets(); renderBoard(); renderAcct();
+    setLocked(false); renderServer(S.server); renderBoard(); wizAfterDetail(first);
     if (first) { document.dispatchEvent(new Event('unlocked')); setTimeout(testEdge, 900); setTimeout(() => scanServers(true), 1500); }
   } catch (e) { /* the pulse loop reports connectivity; keep last data */ }
 }
@@ -656,7 +679,7 @@ function renderRoute() {
   const e = eff(S.opts);
   $('#route').innerHTML = 'Dial <b>' + esc(e.addr) + ':' + esc(e.port) + '</b> &rarr; TLS SNI <b>' + esc(e.sni) + '</b> &rarr; HTTP Host <b>' + esc(e.host) + '</b>' + (e.insecure ? ' &middot; <span class="warnt">certificate check off</span>' : '');
 }
-function optsChanged() { saveOpts(); S.sig = ''; renderRoute(); renderTickets(); }
+function optsChanged() { saveOpts(); renderRoute(); if (W.step === 4) { W.k4 = ''; wizResult(); } }
 const TEXT_FIELDS = { fHost: 'host', fPort: 'port', fAddr: 'addr', fSni: 'sni' };
 Object.keys(TEXT_FIELDS).forEach(id => $('#' + id).addEventListener('input', ev => {
   const el = ev.target, v = el.value.trim(), key = TEXT_FIELDS[id];
@@ -686,16 +709,8 @@ $('#fSniMode').addEventListener('change', ev => {
 });
 $('#fInsecure').addEventListener('change', ev => { S.opts.insecure = ev.target.checked; optsChanged(); });
 $('#fReset').addEventListener('click', () => { S.opts = defaults(); ls.set('sp_opts2', ''); ls.set('sp_opts', ''); syncInputs(); S.sig = ''; renderTickets(); toast('Reset to this server'); });
-$('#copyAll').addEventListener('click', ev => {
-  const list = shown().filter(x => x.supported !== false);
-  if (!list.length) return toast('Nothing to copy with this filter', true);
-  copyWith(ev.currentTarget, list.map(x => uriFor(x, S.opts)).join('\n'), list.length + ' links');
-});
-
-/* ------------------------------------------------------------------ find server */
-const dlgSrv = $('#dlgSrv');
 S.srv = { list: [], busy: false };
-function setSrvCount(n) { const em = $('#srvCount'); if (!em) return; em.hidden = !n; em.textContent = n || ''; }
+function setSrvCount(n) { ['#srvCount', '#hdrCount'].forEach(id => { const em = $(id); if (!em) return; em.hidden = !n; em.textContent = n || ''; }); }
 function renderServers(d, err) {
   const ul = $('#srvList');
   if (d) { S.srv.list = d.servers || []; S.srv.store = d.store; S.srv.reg = d.error; }
@@ -727,7 +742,7 @@ async function scanServers(quiet) {
   const b = $('#srvScan'); if (!quiet) { b.disabled = true; b.innerHTML = SPIN + ' Scanning'; $('#srvLead').innerHTML = SPIN + ' Checking every server…'; }
   try {
     const r = await api('/api/servers', null, 20000);
-    if (r.status === 401) { S.authed = false; setLocked(true); if (!quiet) { dlgSrv.close(); toast('Session ended - unlock again', true); } }
+    if (r.status === 401) { S.authed = false; setLocked(true); if (!quiet) toast('Session ended - unlock again', true); }
     else if (r.ok && r.data) renderServers(r.data);
     else if (!quiet) renderServers(null, (r.data && r.data.error) || 'Could not scan (HTTP ' + r.status + ')');
   } catch (e) { if (!quiet) renderServers(null, 'Could not reach the panel. Check your connection.'); }
@@ -742,15 +757,13 @@ async function srvCall(path, body, btn) {
   } catch (e) { $('#srvErr').textContent = 'Could not reach the panel.'; }
   if (btn) btn.disabled = false; return false;
 }
-function openList() {                                     /* the full server list (manage / remove / add by hand) */
-  if (!S.authed) { toast('Unlock the panel first'); openLogin(); return; }
-  dlgSrv.showModal(); renderServers(); scanServers();
-}
 /* Find server: no dialog. Discovers every deployment (same project + broadcast from other projects/accounts),
    health-checks them, and points the links at the newest one that answers. */
 async function findServers(btn) {
   if (!S.authed) { toast('Unlock the panel first'); openLogin(); return; }
+  $('#serversSec').scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
   if (S.srv.busy) return; S.srv.busy = true;
+  $('#srvLead').innerHTML = SPIN + ' Finding servers\u2026';
   const html = btn.innerHTML; btn.disabled = true; btn.innerHTML = SPIN + (btn.classList.contains('ico') ? '' : ' Finding');
   try {
     const r = await api('/api/servers/discover', {}, 45000);
@@ -771,8 +784,9 @@ async function findServers(btn) {
   btn.innerHTML = html; btn.disabled = false; S.srv.busy = false; setSrvCount((S.srv.list || []).filter(x => x.up).length);
 }
 $('#findServer').addEventListener('click', ev => findServers(ev.currentTarget));
+$('#hdrFind').addEventListener('click', ev => findServers(ev.currentTarget));
+setInterval(() => { if (S.authed && !document.hidden) scanServers(true); }, 45000);     /* the list keeps itself honest */
 $('#fFind').addEventListener('click', ev => findServers(ev.currentTarget));
-$('#srvAll').addEventListener('click', openList);
 $('#srvScan').addEventListener('click', () => scanServers());
 $('#srvAdd').addEventListener('submit', async ev => {
   ev.preventDefault();

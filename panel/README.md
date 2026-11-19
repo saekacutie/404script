@@ -58,3 +58,16 @@ Visitor IPs are never stored; only country + city of the last 20 visits.
 
 Vendored: QR generator (Kazuhiko Arase, MIT); fonts Big Shoulders Display, Hanken Grotesk,
 JetBrains Mono (SIL OFL); land mask derived from Natural Earth (public domain).
+
+
+## Connect flow and one-device logins
+The panel's **Connect** section walks Protocol -> Transport -> Generate -> Credentials and only offers what this
+deployment really carries (Xray protocols, SSH, OpenVPN). Generating creates a random login (UUID / password) and
+applies it to Xray live through its API, so nobody's connection is dropped.
+
+With `PANEL_RANDOM_ONLY=1` (deploy.sh sets it) the fixed deploy-time login is removed at start; only generated logins
+connect. Each login works for one device at a time: the first client IP to connect owns it, any other IP using the same
+login gets a user+source routing rule to a blackhole. When the owner has been gone for `PANEL_LOCK_GRACE` seconds (45)
+the lock is released. The lock needs the real client IP in `X-Forwarded-For` (Xray reads it, trusting that header);
+public client addresses only, proxy addresses are never blocked. Set `PANEL_LOCK=0` to disable it.
+Limits: gRPC/H2 inbounds carry no forwarded address, and a client that forges `X-Forwarded-For` can dodge the lock.
